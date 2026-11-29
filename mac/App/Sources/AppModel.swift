@@ -462,7 +462,7 @@ final class AppModel {
         guard !Task.isCancelled, pendingAmbient?.id == pending.id, !settings.isPaused,
               settings.ambientMode == (mode == .ambient ? .on : .shadow) else { return }
         pendingAmbient = nil
-        policy.didSurface(itemIDs: SurfacePolicy.surfacedItemIDs(for: suggestions), topic: pending.topic)
+        policy.didSurface(itemIDs: suggestions.map { $0.item.id }, topic: pending.topic)
         if mode == .ambient {
             if let waiting, !waiting.interacted { record(.ignored, for: waiting, item: waiting.suggestions.first, position: 0) }
             waiting = entry

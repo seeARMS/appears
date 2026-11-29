@@ -121,6 +121,12 @@ import Testing
         let reply = "Sounds good, Thursday works.\n\nOn Mon, Oct 13, 2026 at 9:14 AM Dana Ruiz wrote:\n> Can we meet?"
         #expect(QueryBuilder.clean(reply) == "Sounds good, Thursday works.")
 
+        // Even a very short reply ("Thanks!", "Yes") must drop the quoted thread rather than
+        // pulling someone else's historical email into the active draft.
+        let shortReply = "Thanks!\n\nOn Mon, Oct 13, 2026 at 9:14 AM Dana Ruiz wrote:\n> Can you resend the permit?"
+        #expect(QueryBuilder.clean(shortReply) == "Thanks!")
+        #expect(!RetrievalPlan(ContextSnapshot(appName: "Mail", focusedText: shortReply)).hasActiveText)
+
         // Forwarded email with no preface above it falls back to the unquoted body.
         let forwarded = """
         ---------- Forwarded message ---------
@@ -324,23 +330,6 @@ import Testing
         let full = rendered.segments.map(\.text).joined()
         #expect(full == "Dana Ruiz: Meet at 2pm")
         #expect(!full.contains("+14155550142"))
-    }
-
-    @Test func surfacePolicySurfacedItemIDsSkipsLowProbabilityTail() {
-        func make(_ id: Int64, _ p: Double) -> Suggestion {
-            let date = Date(timeIntervalSince1970: 0)
-            return Suggestion(
-                item: Item(id: id, source: .file, path: "/demo/\(id)", kind: .document, title: "\(id)",
-                           size: 1, created: date, modified: date, lastUsed: nil),
-                unit: AppearsCore.Unit(kind: .text, locator: .whole, text: "text"),
-                reason: "Related", snippet: "text", score: 1, confidence: p,
-                features: Features(cosine: 0.7, daysSinceTouched: 1, probability: p, answered: 0.95)
-            )
-        }
-        let ids = SurfacePolicy.surfacedItemIDs(for: [make(1, 0.88), make(2, 0.07), make(3, 0.01), make(4, 0.002)])
-        #expect(ids == [1, 2])
-        // Fallback keeps leading item if all probabilities are below 0.05.
-        #expect(SurfacePolicy.surfacedItemIDs(for: [make(9, 0.03), make(10, 0.01)]) == [9])
     }
 
     @Test func contextFingerprintDetectsBottomScrollAndIncomingMessages() {

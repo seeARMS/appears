@@ -147,7 +147,10 @@ public enum QueryBuilder {
             lines.append(line)
         }
         let cleaned = normalizeWhitespace(lines.joined(separator: "\n"))
-        if cleaned.count >= 12 || !sawQuotedOrForwarded { return cleaned }
+        // Only fall back to the quoted/forwarded body when there is no new text at all above it;
+        // a short reply ("Yes", "Thanks!") must still drop the quoted thread so old text never
+        // becomes part of the user's active draft.
+        if !cleaned.isEmpty || !sawQuotedOrForwarded { return cleaned }
 
         // Reading a forwarded email or quoted message with no new text above it: strip the
         // quote markers and headers rather than returning nothing.
