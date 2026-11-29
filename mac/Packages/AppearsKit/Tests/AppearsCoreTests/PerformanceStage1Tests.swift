@@ -336,4 +336,41 @@ private actor ConcurrencyTrackingEmbedder: Embedder {
         #expect(decisions.count == 2)
         #expect(await deciderBase.calls == 1)
     }
+
+    @Test func boundedTextDecodingHandlesSplitMultibyteUTF8UTF16AndLatin1WithinReadCap() throws {
+        let folder = FileManager.default.temporaryDirectory.appending(path: "appears-stage1-text-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+
+        let cap = 128 << 10
+
+        // 1. UTF-8 file where a 4-byte emoji straddles the exact 128 KB read boundary.
+        let utf8URL = folder.appending(path: "split-utf8.txt")
+        var utf8Data = Data(repeating: UInt8(ascii: "a"), count: cap - 2)
+        utf8Data.append(contentsOf: "🌿".utf8) // 4 bytes: straddles cap - 2 ..< cap + 2
+        utf8Data.append(contentsOf: "TAIL_MARKER_PAST_CAP".utf8)
+        try utf8Data.write(to: utf8URL)
+        let utf8Decoded = try #require(Extractor.readText(utf8URL))
+        #expect(utf8Decoded.count == cap - 2)
+        #expect(!utf8Decoded.contains("\u{FFFD}"))
+        #expect(!utf8Decoded.contains("TAIL_MARKER_PAST_CAP"))
+
+        // 2. UTF-16 LE file with BOM exceeding 128 KB (does not fall back to reading the whole file).
+        let utf16URL = folder.appending(path: "large-utf16.txt")
+        let utf16Body = "Kitchen quote header\n" + String(repeating: "x", count: cap) + "\nTAIL_MARKER_PAST_CAP"
+        var utf16Data = Data([0xFF, 0xFE])
+        utf16Data.append(try #require(utf16Body.data(using: .utf16LittleEndian)))
+        try utf16Data.write(to: utf16URL)
+        let utf16Decoded = try #require(Extractor.readText(utf16URL))
+        #expect(utf16Decoded.hasPrefix("Kitchen quote header\n"))
+        #expect(!utf16Decoded.contains("TAIL_MARKER_PAST_CAP"))
+
+        // 3. ISO Latin-1 file with non-UTF-8 bytes exceeding 128 KB.
+        let latin1URL = folder.appending(path: "large-latin1.txt")
+        let latin1Body = "Caf\u{00E9} menu\n" + String(repeating: "b", count: cap) + "\nTAIL_MARKER_PAST_CAP"
+        try #require(latin1Body.data(using: .isoLatin1)).write(to: latin1URL)
+        let latin1Decoded = try #require(Extractor.readText(latin1URL))
+        #expect(latin1Decoded.hasPrefix("Café menu\n"))
+        #expect(!latin1Decoded.contains("TAIL_MARKER_PAST_CAP"))
+    }
 }

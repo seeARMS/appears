@@ -88,6 +88,7 @@ final class AppModel {
     @ObservationIgnored private var statusTask: Task<Void, Never>?
     @ObservationIgnored private var scanStatusTask: Task<Void, Never>?
     @ObservationIgnored private(set) var sourcesUpdate: Task<Void, Never>?
+    @ObservationIgnored private var meetingCheckTask: Task<Void, Never>?
     @ObservationIgnored private var meetingExpiry: Task<Void, Never>?
     private struct PendingAmbient {
         let id = UUID()
@@ -161,7 +162,7 @@ final class AppModel {
         reader.onChange = { [weak self] change in self?.contextChanged(change) }
         reader.start()
         calendar.lead = settings.calendarLead
-        calendar.onDue = { [weak self] event in Task { await self?.meetingCheck(event) } }
+        calendar.onDue = { [weak self] event in self?.scheduleMeetingCheck(event) }
         startCalendar()
         if powerObservers.isEmpty {
             powerObservers = [
@@ -195,6 +196,7 @@ final class AppModel {
     private func powerStateChanged() {
         if Self.isAmbientThrottled {
             dwellTask?.cancel()
+            meetingCheckTask?.cancel()
         } else if settings.onboarded, settings.ambientMode != .off, !settings.isPaused {
             contextChanged()
         }
@@ -474,18 +476,37 @@ final class AppModel {
     // MARK: - Meetings
 
     /// A meeting is coming up: look for what you already have about it, quietly. The same
-    /// policy as a window (the threshold, signal gap and item deduplication), minus the dwell: the
-    /// lead time is the moment. Its suggestion waits behind the glyph until shortly after the
-    /// meeting starts, whatever window you're in.
+    /// policy as a window (the threshold, signal gap, power/thermal gating and item
+    /// deduplication), minus the dwell: the lead time is the moment. Its suggestion waits
+    /// behind the glyph until shortly after the meeting starts, whatever window you're in.
+    private func scheduleMeetingCheck(_ event: CalendarEvent) {
+        meetingCheckTask?.cancel()
+        meetingCheckTask = Task { [weak self] in
+            await self?.meetingCheck(event)
+        }
+    }
+
     private func meetingCheck(_ event: CalendarEvent) async {
         guard modelDownload.phase == .ready, settings.calendarContext, settings.ambientMode != .off, !settings.isPaused,
-              settings.onboarded || CalendarWatcher.isInjecting else { return }
+              settings.onboarded || CalendarWatcher.isInjecting,
+              CalendarWatcher.isInjecting || !Self.isAmbientThrottled else { return }
+        while true {
+            let cooldownDelay = policy.signalDelay()
+            guard cooldownDelay > 0 else { break }
+            do { try await Task.sleep(for: .seconds(cooldownDelay)) }
+            catch { return }
+            guard !Task.isCancelled, modelDownload.phase == .ready, settings.calendarContext,
+                  settings.ambientMode != .off, !settings.isPaused,
+                  CalendarWatcher.isInjecting || !Self.isAmbientThrottled,
+                  event.start > Date() else { return }
+        }
         let snapshot = event.snapshot()
         meetingLookupRevision += 1
         let token = SearchToken(session: meetingSession, revision: meetingLookupRevision)
         guard let response = try? await engine.related(
             RecallRequest(context: retrievalContext(snapshot), trigger: .ambient, limit: Self.contextResultLimit, token: token)
         ) else { return }
+        guard !Task.isCancelled else { return }
         policy.settings = settings.policySettings
         let signal = policy.signalable(response.suggestions)
         Self.log.info("Looked ahead to a meeting: top confidence \(response.confidence, format: .fixed(precision: 2), privacy: .public), \(signal.count, privacy: .public) could signal")
@@ -517,6 +538,10 @@ final class AppModel {
     func setCalendarContext(_ on: Bool) {
         settings.calendarContext = on
         startCalendar()
+        if !on {
+            meetingCheckTask?.cancel()
+            meetingCheckTask = nil
+        }
         if !on, pendingAmbient?.meeting != nil {
             signalTask?.cancel()
             pendingAmbient = nil
@@ -808,6 +833,7 @@ final class AppModel {
     func pause(for interval: TimeInterval?) {
         settings.pausedUntil = interval.map { Date().addingTimeInterval($0) }
         dwellTask?.cancel()
+        meetingCheckTask?.cancel()
         signalTask?.cancel()
         pendingAmbient = nil
         waiting = nil
@@ -824,6 +850,7 @@ final class AppModel {
     func setAmbientMode(_ mode: AmbientMode) {
         settings.ambientMode = mode
         dwellTask?.cancel()
+        meetingCheckTask?.cancel()
         signalTask?.cancel()
         pendingAmbient = nil
         waiting = nil

@@ -95,20 +95,66 @@ public enum Extractor {
         return try? handle.read(upToCount: limit)
     }
 
+    /// Drops an incomplete trailing UTF-8 multibyte sequence when a file was truncated at `maxTextReadBytes`.
+    private static func trimIncompleteUTF8Tail(_ data: Data) -> Data {
+        guard !data.isEmpty else { return data }
+        let start = max(0, data.count - 4)
+        for index in stride(from: data.count - 1, through: start, by: -1) {
+            let byte = data[index]
+            if byte & 0x80 == 0 { return data } // ASCII ends cleanly
+            if byte & 0xC0 == 0xC0 { // Leading byte of a multibyte scalar
+                let expected: Int
+                if byte & 0xE0 == 0xC0 { expected = 2 }
+                else if byte & 0xF0 == 0xE0 { expected = 3 }
+                else if byte & 0xF8 == 0xF0 { expected = 4 }
+                else { return data }
+                let remaining = data.count - index
+                return remaining < expected ? data.prefix(index) : data
+            }
+        }
+        return data
+    }
+
+    /// Decodes bounded bytes without ever falling back to reading the entire file from disk.
+    static func decodeBoundedText(_ data: Data) -> String {
+        guard !data.isEmpty else { return "" }
+        // Handle UTF-16 BOMs first so odd-byte truncation at the read cap still decodes cleanly.
+        if data.count >= 2 {
+            let b0 = data[data.startIndex], b1 = data[data.index(after: data.startIndex)]
+            if (b0 == 0xFF && b1 == 0xFE) || (b0 == 0xFE && b1 == 0xFF) {
+                let evenCount = data.count & ~1
+                let slice = data.prefix(evenCount)
+                let encoding: String.Encoding = (b0 == 0xFF) ? .utf16LittleEndian : .utf16BigEndian
+                if let text = String(data: slice, encoding: encoding) {
+                    return text.hasPrefix("\u{FEFF}") ? String(text.dropFirst()) : text
+                }
+                // Drop a trailing unpaired surrogate code unit if the 128 KB cut split a surrogate pair.
+                if evenCount >= 4, let text = String(data: data.prefix(evenCount - 2), encoding: encoding) {
+                    return text.hasPrefix("\u{FEFF}") ? String(text.dropFirst()) : text
+                }
+            }
+        }
+        let utf8Slice = trimIncompleteUTF8Tail(data)
+        if let text = String(data: utf8Slice, encoding: .utf8) {
+            return text.hasPrefix("\u{FEFF}") ? String(text.dropFirst()) : text
+        }
+        var converted: NSString?
+        let detected = NSString.stringEncoding(for: data, encodingOptions: nil, convertedString: &converted, usedLossyConversion: nil)
+        if detected != 0, let converted {
+            return converted as String
+        }
+        return String(decoding: utf8Slice, as: UTF8.self)
+    }
+
     static func readText(_ url: URL) -> String? {
         let ext = url.pathExtension.lowercased()
         switch ext {
         case "txt", "md", "markdown":
             guard let data = readBoundedData(url) else { return nil }
-            if let text = String(data: data, encoding: .utf8) { return text }
-            var encoding = String.Encoding.utf8
-            if let text = try? String(contentsOf: url, usedEncoding: &encoding) {
-                return String(text.prefix(maxTextReadBytes))
-            }
-            return String(decoding: data, as: UTF8.self)
+            return decodeBoundedText(data)
         case "html", "htm":
             guard let data = readBoundedData(url) else { return nil }
-            return stripHTML(String(decoding: data, as: UTF8.self))
+            return stripHTML(decodeBoundedText(data))
         case "rtf":
             return try? NSAttributedString(url: url, options: [.documentType: NSAttributedString.DocumentType.rtf], documentAttributes: nil).string
         case "docx":
