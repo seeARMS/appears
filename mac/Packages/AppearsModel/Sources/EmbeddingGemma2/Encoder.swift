@@ -53,6 +53,8 @@ public actor TextEncoder {
     private let directory: URL
     private let model: TextModel
     private var cachedTokenizer: (any Tokenizer)?
+    private var tokenizerGeneration: UInt64 = 0
+    private var tokenizerLoad: (generation: UInt64, task: Task<any Tokenizer, Error>)?
     private let mediaTokens: MediaTokenIDs?
     private var vision: VisionModel?
     private var audio: AudioModel?
@@ -75,13 +77,35 @@ public actor TextEncoder {
 
     public var hasLoadedTokenizer: Bool { cachedTokenizer != nil }
 
-    public func unloadTokenizer() { cachedTokenizer = nil }
+    public func unloadTokenizer() {
+        tokenizerGeneration &+= 1
+        tokenizerLoad = nil
+        cachedTokenizer = nil
+    }
 
     private func requireTokenizer() async throws -> any Tokenizer {
         if let cachedTokenizer { return cachedTokenizer }
-        let loaded = try await AutoTokenizer.from(modelFolder: directory)
-        cachedTokenizer = loaded
-        return loaded
+        let generation = tokenizerGeneration
+        let task: Task<any Tokenizer, Error>
+        if let inFlight = tokenizerLoad, inFlight.generation == generation {
+            task = inFlight.task
+        } else {
+            let directory = self.directory
+            let created = Task<any Tokenizer, Error> {
+                try await AutoTokenizer.from(modelFolder: directory)
+            }
+            tokenizerLoad = (generation, created)
+            task = created
+        }
+        do {
+            let loaded = try await task.value
+            if tokenizerLoad?.generation == generation { tokenizerLoad = nil }
+            if tokenizerGeneration == generation { cachedTokenizer = loaded }
+            return loaded
+        } catch {
+            if tokenizerLoad?.generation == generation { tokenizerLoad = nil }
+            throw error
+        }
     }
 
     public func tokenize(_ texts: [String], task: EmbeddingTask = .raw) async throws -> [[Int]] {

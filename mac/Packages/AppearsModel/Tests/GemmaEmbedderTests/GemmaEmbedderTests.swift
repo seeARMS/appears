@@ -83,9 +83,13 @@ struct GemmaEmbedderTests {
         #expect(await !embedder.encoder.hasLoadedTokenizer)
         await embedder.unloadVision()
 
-        // A text containing a literal added token falls back to AutoTokenizer and unloads on idle.
-        let fallbackRows = try await embedder.tokenize(formatted: ["literal <bos> token"])
-        #expect(fallbackRows.count == 1 && !fallbackRows[0].isEmpty)
+        // Concurrent fallback tokenizations share a single load, and idle cleanup releases it
+        // even if unload races with an in-flight load.
+        async let fallbackA = embedder.tokenize(formatted: ["literal <bos> token"])
+        async let fallbackB = embedder.tokenize(formatted: ["literal <eos> token"])
+        let (rowsA, rowsB) = try await (fallbackA, fallbackB)
+        #expect(rowsA.count == 1 && !rowsA[0].isEmpty)
+        #expect(rowsB.count == 1 && !rowsB[0].isEmpty)
         #expect(await embedder.encoder.hasLoadedTokenizer)
 
         // Verify the pre-parsed image token sequence matches AutoTokenizer bit-for-bit.
