@@ -130,7 +130,7 @@ struct MatchToastView: View {
         return SuggestionEvidence(
             suggestion, terms: terms, style: .search,
             sourceText: contacts.displayText(source, for: suggestion.item),
-            evidenceText: suggestion.evidence.map { contacts.displayText($0.text, for: suggestion.item) }
+            evidenceText: contacts.displayEvidenceText(for: suggestion)
         )
     }
 

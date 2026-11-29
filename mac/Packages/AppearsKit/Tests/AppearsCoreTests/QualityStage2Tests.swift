@@ -60,21 +60,8 @@ import Testing
             ])
         }
 
-        // Verify query plans use the dedicated chat_id partial indexes matching IndexStore's
-        // actual messageHits (created DESC, all kinds) and messageNeighbours (modified BETWEEN, kind='message') SQL.
+        // Verify messageNeighbours range-scans item_message_chat_modified on (chat_id, modified).
         let dbQueue = try DatabaseQueue(path: url.path)
-        let hitPlan = try dbQueue.read { db in
-            try Row.fetchAll(db, sql: """
-                EXPLAIN QUERY PLAN
-                SELECT u.id FROM unit u
-                JOIN item ON item.id = u.item_id
-                WHERE item.source = 'messages' AND item.never_show = 0 AND item.chat_id IN (77)
-                ORDER BY item.created DESC LIMIT 10
-                """).compactMap { $0["detail"] as String? }.joined(separator: "\n")
-        }
-        #expect(hitPlan.contains("item_message_chat_created"), "Expected item_message_chat_created in plan:\n\(hitPlan)")
-        #expect(!hitPlan.contains("USE TEMP B-TREE"), "Expected index-ordered scan without temp B-tree:\n\(hitPlan)")
-
         let neighbourPlan = try dbQueue.read { db in
             try Row.fetchAll(db, sql: """
                 EXPLAIN QUERY PLAN
@@ -84,7 +71,8 @@ import Testing
                 ORDER BY abs(item.modified - 1700000300) LIMIT 40
                 """).compactMap { $0["detail"] as String? }.joined(separator: "\n")
         }
-        #expect(neighbourPlan.contains("item_message_chat_modified"), "Expected item_message_chat_modified in plan:\n\(neighbourPlan)")
+        #expect(neighbourPlan.contains("item_message_chat_modified (chat_id=? AND modified>? AND modified<?)"),
+                "Expected item_message_chat_modified range scan in plan:\n\(neighbourPlan)")
 
         // Verify queries still return exact scoped results and neighbours.
         let scoped = try store.messageHits("\"cedar\"", chatIDs: [77], limit: 10, newestFirst: true)
@@ -94,7 +82,8 @@ import Testing
         #expect(neighbours.allSatisfy { $0.0.message?.chatID == 77 })
         #expect(neighbours.count == 5)
 
-        // Verify v8-chat-id migration backfills chat_id on a legacy pre-v8 database that lacked the column.
+        // Verify v8-chat-id migration backfills chat_id on a legacy pre-v8 database that lacked the column,
+        // and v9-extractor-refresh selectively re-queues only rows affected by the relaxed Stage 2 thresholds.
         let legacyURL = folder.appending(path: "legacy.sqlite")
         _ = try IndexStore(url: legacyURL)
         let legacyQueue = try DatabaseQueue(path: legacyURL.path)
@@ -103,7 +92,7 @@ import Testing
                 DROP INDEX IF EXISTS item_message_chat_created;
                 DROP INDEX IF EXISTS item_message_chat_modified;
                 ALTER TABLE item DROP COLUMN chat_id;
-                DELETE FROM grdb_migrations WHERE identifier = 'v8-chat-id';
+                DELETE FROM grdb_migrations WHERE identifier IN ('v8-chat-id', 'v9-extractor-refresh');
                 """)
             let refJSON = try JSONEncoder().encode(MessageReference(rowID: 99, guid: "legacy-guid", chatID: 4242, conversationURL: nil))
             try db.execute(
@@ -123,6 +112,26 @@ import Testing
                 sql: "INSERT INTO unit_fts (rowid, text, title) VALUES (?, 'Legacy backfilled cedar notice', 'Legacy Chat')",
                 arguments: [unitID]
             )
+
+            // Seed pre-upgrade files to verify v9-extractor-refresh selectivity:
+            // 1. Failed cropped screenshot (state=2) -> re-queued (state=0)
+            try db.execute(sql: "INSERT INTO item (source, path, kind, title, size, created, modified, metadata_only, signature, state) VALUES ('file', '/demo/crop.png', 'image', 'crop.png', 100, 1, 1, 0, 's1', 2)")
+            // 2. Indexed photo with 18-char OCR on image unit and no text unit -> re-queued (state=0)
+            try db.execute(sql: "INSERT INTO item (source, path, kind, title, size, created, modified, metadata_only, signature, state) VALUES ('file', '/demo/wifi.jpg', 'image', 'wifi.jpg', 100, 1, 1, 0, 's2', 1)")
+            let wifiID = db.lastInsertedRowID
+            try db.execute(sql: "INSERT INTO unit (item_id, kind, locator, text, vector) VALUES (?, 1, 'whole', 'WiFi: trout-meadow', ?)", arguments: [wifiID, Data([0, 0, 0, 0])])
+            // 3. Indexed sunset photo with empty OCR -> stays indexed (state=1)
+            try db.execute(sql: "INSERT INTO item (source, path, kind, title, size, created, modified, metadata_only, signature, state) VALUES ('file', '/demo/sunset.jpg', 'image', 'sunset.jpg', 100, 1, 1, 0, 's3', 1)")
+            let sunsetID = db.lastInsertedRowID
+            try db.execute(sql: "INSERT INTO unit (item_id, kind, locator, text, vector) VALUES (?, 1, 'whole', '', ?)", arguments: [sunsetID, Data([0, 0, 0, 0])])
+            // 4. Metadata-only fallback receipt (locator='whole') -> re-queued (state=0)
+            try db.execute(sql: "INSERT INTO item (source, path, kind, title, size, created, modified, metadata_only, signature, state) VALUES ('file', '/demo/receipt.txt', 'document', 'receipt.txt', 100, 1, 1, 0, 's4', 1)")
+            let receiptID = db.lastInsertedRowID
+            try db.execute(sql: "INSERT INTO unit (item_id, kind, locator, text, vector) VALUES (?, 0, 'whole', 'receipt.txt in demo', ?)", arguments: [receiptID, Data([0, 0, 0, 0])])
+            // 5. Normal chunked document (locator='chunk:0') -> stays indexed (state=1)
+            try db.execute(sql: "INSERT INTO item (source, path, kind, title, size, created, modified, metadata_only, signature, state) VALUES ('file', '/demo/notes.md', 'document', 'notes.md', 100, 1, 1, 0, 's5', 1)")
+            let notesID = db.lastInsertedRowID
+            try db.execute(sql: "INSERT INTO unit (item_id, kind, locator, text, vector) VALUES (?, 0, 'chunk:0', 'Normal prose document', ?)", arguments: [notesID, Data([0, 0, 0, 0])])
         }
         let migrated = try IndexStore(url: legacyURL)
         let backfilledChatID: Int64? = try legacyQueue.read { db in
@@ -131,9 +140,20 @@ import Testing
         #expect(backfilledChatID == 4242)
         let migratedHits = try migrated.messageHits("\"backfilled\"", chatIDs: [4242], limit: 5, newestFirst: true)
         #expect(migratedHits.count == 1)
+
+        let states: [String: Int] = try legacyQueue.read { db in
+            Dictionary(uniqueKeysWithValues: try Row.fetchAll(db, sql: "SELECT path, state FROM item WHERE source = 'file'").map {
+                ($0["path"] as String, $0["state"] as Int)
+            })
+        }
+        #expect(states["/demo/crop.png"] == 0)
+        #expect(states["/demo/wifi.jpg"] == 0)
+        #expect(states["/demo/receipt.txt"] == 0)
+        #expect(states["/demo/sunset.jpg"] == 1)
+        #expect(states["/demo/notes.md"] == 1)
     }
 
-    @Test func topIDFQueryExcludesConversationalFillersWhilePreservingPrimaryTerms() throws {
+    @Test func topIDFQueryExcludesConversationalFillersAndAbsentTerms() throws {
         let folder = try temporaryFolder()
         defer { try? FileManager.default.removeItem(at: folder) }
         let store = try IndexStore(url: folder.appending(path: "index.sqlite"))
@@ -145,27 +165,33 @@ import Testing
             let text = i == 0 ? "Just like not get cedar point bill waived" : "Just like not get back time sure okay"
             _ = try store.replaceUnits(itemID: id, title: "Chat", units: [(AppearsCore.Unit(kind: .text, locator: .whole, text: text), [1, 0])])
         }
-        let lexical = try LexicalTerms("Just like not get back cedar point bill", store: store)
+        // Include 6+ terms absent from the index (df == 0); they must not crowd out indexed terms.
+        let lexical = try LexicalTerms("alphaone betatwo gammathree deltafour epsilonfive zetasix just like not cedar bill", store: store)
         #expect(lexical.terms.contains("not"))
         #expect(!lexical.topIDFQuery.contains("\"just\""))
         #expect(!lexical.topIDFQuery.contains("\"like\""))
         #expect(!lexical.topIDFQuery.contains("\"not\""))
+        #expect(!lexical.topIDFQuery.contains("\"alphaone\""))
         #expect(lexical.topIDFQuery.contains("\"cedar\""))
         #expect(lexical.topIDFQuery.contains("\"bill\""))
     }
 
-    @Test func queryBuilderCleanPreservesForwardedAndQuotedOnlyBodies() {
+    @Test func queryBuilderCleanPreservesForwardedVisibleTextButNotEmptyReplyCompose() {
         // Substantive new reply still drops the quoted thread underneath.
         let reply = "Sounds good, Thursday works.\n\nOn Mon, Oct 13, 2026 at 9:14 AM Dana Ruiz wrote:\n> Can we meet?"
         #expect(QueryBuilder.clean(reply) == "Sounds good, Thursday works.")
 
-        // Even a very short reply ("Thanks!", "Yes") must drop the quoted thread rather than
-        // pulling someone else's historical email into the active draft.
+        // Both a short reply ("Thanks!") AND a completely blank reply compose box above an
+        // "On ... wrote:" block must drop the quoted thread so old email never becomes active draft text.
         let shortReply = "Thanks!\n\nOn Mon, Oct 13, 2026 at 9:14 AM Dana Ruiz wrote:\n> Can you resend the permit?"
         #expect(QueryBuilder.clean(shortReply) == "Thanks!")
         #expect(!RetrievalPlan(ContextSnapshot(appName: "Mail", focusedText: shortReply)).hasActiveText)
 
-        // Forwarded email with no preface above it falls back to the unquoted body.
+        let blankReply = "\n\nOn Mon, Oct 13, 2026 at 9:14 AM Dana Ruiz wrote:\n> Can you resend the permit?"
+        #expect(QueryBuilder.clean(blankReply).isEmpty)
+        #expect(!RetrievalPlan(ContextSnapshot(appName: "Mail", focusedText: blankReply)).hasActiveText)
+
+        // Forwarded email in visible reading text (allowQuotedFallback: true) reads the unquoted body.
         let forwarded = """
         ---------- Forwarded message ---------
         > Please bring the kitchen remodel permit to Thursday's inspection.
@@ -173,7 +199,7 @@ import Testing
         --
         Signature ignored
         """
-        let cleaned = QueryBuilder.clean(forwarded)
+        let cleaned = QueryBuilder.clean(forwarded, allowQuotedFallback: true)
         #expect(cleaned.contains("kitchen remodel permit"))
         #expect(cleaned.contains("BLD-2024-0457"))
         #expect(!cleaned.contains("Forwarded message"))
@@ -355,32 +381,39 @@ import Testing
         }
     }
 
-    @Test func suggestionEvidencePrefersResolvedEvidenceText() {
+    @Test func suggestionEvidencePrefersResolvedEvidenceTextAndFlagsLiveMessageBodies() {
         let date = Date(timeIntervalSince1970: 1_700_000_000)
         let item = Item(id: 1, source: .messages, path: "messages:1", kind: .message, title: "+14155550142",
                         size: 20, created: date, modified: date, lastUsed: nil)
         let unit = AppearsCore.Unit(id: 1, itemID: 1, kind: .text, locator: .whole, text: "+14155550142: Meet at 2pm")
-        let evidence = PassageEvidence(text: "+14155550142: Meet at 2pm", sources: [], cosine: 0.9)
+        let indexedEvidence = PassageEvidence(text: "+14155550142: Meet at 2pm", sources: [
+            .init(itemID: 1, unitID: 1, message: nil, modified: date, utf16Location: 0, utf16Length: 25),
+        ], cosine: 0.9)
+        #expect(!indexedEvidence.hasLiveMessageBody)
+        let liveEvidence = PassageEvidence(text: "+14155550142: call this number", sources: [
+            .init(itemID: 1, unitID: 1, message: MessageReference(rowID: 1, guid: "g", chatID: 1, conversationURL: nil),
+                  modified: date, utf16Location: 0, utf16Length: 30),
+        ], cosine: 0.9)
+        #expect(liveEvidence.hasLiveMessageBody)
         let suggestion = Suggestion(item: item, unit: unit, reason: "Related · from Nov 2026", snippet: unit.text,
                                     score: 0.9, confidence: 0.9, features: Features(cosine: 0.9, daysSinceTouched: 1),
-                                    evidence: evidence)
+                                    evidence: indexedEvidence)
         let rendered = SuggestionEvidence(suggestion, terms: ["2pm"], evidenceText: "Dana Ruiz: Meet at 2pm")
         let full = rendered.segments.map(\.text).joined()
         #expect(full == "Dana Ruiz: Meet at 2pm")
         #expect(!full.contains("+14155550142"))
     }
 
-    @Test func contextFingerprintDetectsMiddleAndBottomChanges() {
-        let head = String(repeating: "Header line. ", count: 35)
-        let tail = String(repeating: "Footer line. ", count: 35)
+    @Test func contextFingerprintIgnoresTimedTailJitterButDetectsDraftEdits() {
+        let head = String(repeating: "Header line. ", count: 40)
         let a = ContextSnapshot(bundleID: "com.apple.MobileSMS", windowTitle: "Sam",
-                                visibleText: head + "Middle one." + tail)
-        let midChanged = ContextSnapshot(bundleID: "com.apple.MobileSMS", windowTitle: "Sam",
-                                         visibleText: head + "Middle two." + tail)
-        let tailChanged = ContextSnapshot(bundleID: "com.apple.MobileSMS", windowTitle: "Sam",
-                                          visibleText: head + "Middle one." + tail + "New incoming message.")
-        #expect(a.fingerprint(salt: "salt") != midChanged.fingerprint(salt: "salt"))
-        #expect(a.fingerprint(salt: "salt") != tailChanged.fingerprint(salt: "salt"))
+                                focusedText: "Draft start.", visibleText: head + "Tail cutoff A")
+        let b = ContextSnapshot(bundleID: "com.apple.MobileSMS", windowTitle: "Sam",
+                                focusedText: "Draft start.", visibleText: head + "Tail cutoff B")
+        let edited = ContextSnapshot(bundleID: "com.apple.MobileSMS", windowTitle: "Sam",
+                                     focusedText: "Draft start. New edit.", visibleText: head + "Tail cutoff A")
+        #expect(a.fingerprint(salt: "salt") == b.fingerprint(salt: "salt"))
+        #expect(a.fingerprint(salt: "salt") != edited.fingerprint(salt: "salt"))
     }
 
     @Test func decisionFramingIncludesVisibleContextOnlyForRecallIntentAndLabelsOtherConversations() {
@@ -420,14 +453,14 @@ import Testing
         #expect(!selReq.record.contains("made it up to the cabin"))
     }
 
-    /// Semantic-only embedder where the contextual query (containing "ergonomic workstation")
-    /// maps to axis [0, 1, 0], the generic primary draft maps to [1, 0, 0], and the target doc
-    /// shares zero lexical tokens with the window title, visible text, or draft so FTS cannot rescue it.
+    /// Semantic-only embedder with passage refinement ENABLED where the contextual query
+    /// (containing "ergonomic workstation") maps to axis [0, 1, 0], the generic primary draft
+    /// maps to [1, 0, 0], and the target doc shares zero lexical tokens with title/visible/draft
+    /// so FTS cannot rescue it and only contextual shortlist reservation + passage refinement finds it.
     private struct ContextualSemanticEmbedder: Embedder {
         let modelID = "contextual-semantic-test"
         let dimension = 3
         let supportsImages = false
-        var supportsPassageRefinement: Bool { false }
 
         func embed(queries: [String]) async throws -> [[Float]] {
             queries.map { $0.contains("ergonomic workstation") ? [0, 1, 0] : [1, 0, 0] }
@@ -438,7 +471,7 @@ import Testing
         func embed(images: [CGImage]) async throws -> [[Float]] { [] }
     }
 
-    @Test func contextualDenseDiscoveryReachesDeciderForGenericDraft() async throws {
+    @Test func contextualDenseDiscoverySurvivesFullShortlistAndPassageRefinement() async throws {
         let folder = try temporaryFolder()
         defer { try? FileManager.default.removeItem(at: folder) }
         let store = try IndexStore(url: folder.appending(path: "index.sqlite"))
@@ -446,8 +479,9 @@ import Testing
         let vectors = VectorIndex(dimension: embedder.dimension)
         let date = Date(timeIntervalSince1970: 1_700_000_000)
 
-        // Target shares zero keywords with title, visible text, or draft — only contextual vector search finds it.
-        let files: [(String, String)] = [("order.txt", "Confirmation FW-88310 oak tabletop motor unit")] + (1...20).map {
+        // Seed 60 primary-matching filler docs (> 48 shortlist cap) plus 1 target doc with zero lexical overlap
+        // and zero primary cosine (orthogonal [0, 1, 0] vs [1, 0, 0]).
+        let files: [(String, String)] = [("order.txt", "Confirmation FW-88310 oak tabletop motor unit")] + (1...60).map {
             ("filler-\($0).txt", "Sure let me double check what we agreed on regarding project alpha \($0)")
         }
         for (name, text) in files {

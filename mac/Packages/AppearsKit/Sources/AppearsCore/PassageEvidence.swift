@@ -19,6 +19,12 @@ public struct PassageEvidence: Sendable, Codable, Hashable {
     public var sources: [Source]
     public var cosine: Double
 
+    /// True when the quoted passage was read directly from live `chat.db` message bodies,
+    /// which carry no indexed `"<sender>: "` prefixes and must be shown and copied verbatim.
+    public var hasLiveMessageBody: Bool {
+        sources.contains { $0.message != nil }
+    }
+
     /// Identities, rather than conversation names or similar wording, define duplicates.
     func overlaps(_ other: Self) -> Bool {
         // Supporting context may be shared by distinct follow-ups. Compare the

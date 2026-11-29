@@ -107,6 +107,18 @@ final class ContactDirectory {
     func displayText(_ text: String, for item: Item) -> String { snapshot.displayText(text, for: item) }
     func displaySnippet(for suggestion: Suggestion) -> String { snapshot.displaySnippet(for: suggestion) }
     func displayLine(_ line: MatchedLine, for item: Item) -> MatchedLine { snapshot.displayLine(line, for: item) }
+
+    /// Verified live `chat.db` passages contain raw message bodies without sender prefixes, so
+    /// leading `"phone:"` / `"email:"` text is user content and must stay verbatim.
+    func displayEvidenceText(for suggestion: Suggestion) -> String? {
+        guard let evidence = suggestion.evidence else { return nil }
+        return evidence.hasLiveMessageBody ? evidence.text : snapshot.displayText(evidence.text, for: suggestion.item)
+    }
+
+    func displayLine(_ line: MatchedLine, for suggestion: Suggestion) -> MatchedLine {
+        if suggestion.evidence?.hasLiveMessageBody == true { return line }
+        return snapshot.displayLine(line, for: suggestion.item)
+    }
 }
 
 /// A message's contact photo, or initials when the contact has no photo. Attached photos

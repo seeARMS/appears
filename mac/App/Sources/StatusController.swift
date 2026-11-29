@@ -208,7 +208,7 @@ final class StatusController: NSObject, NSMenuItemValidation {
     /// in. (⌘C is left free.)
     func copyLine() {
         guard let selected = model.sourcePreview ?? model.selected, let line = selected.line else { return }
-        model.contacts.displayLine(line, for: selected.item).copyToPasteboard()
+        model.contacts.displayLine(line, for: selected).copyToPasteboard()
         model.act(.copiedLine, on: selected)
         close()
     }

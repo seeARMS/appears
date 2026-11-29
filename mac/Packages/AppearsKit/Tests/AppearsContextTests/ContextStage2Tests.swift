@@ -12,9 +12,10 @@ import Testing
         let tail = "The final sentence at the bottom of a long note about the cabin wifi."
         let full = prefix + tail
 
-        // Caret at the very end captures the tail within the 8 KB budget.
-        let endSlice = ContextReader.sliceAroundCaret(full, caretUTF16: (full as NSString).length, budget: 8_000)
-        #expect(endSlice.count <= 8_000)
+        // Caret at the very end captures the tail within the 1,500-char default budget so it
+        // fits inside both QueryBuilder.denseBudget (2,000) and DecisionFraming's active clip (1,500).
+        let endSlice = ContextReader.sliceAroundCaret(full, caretUTF16: (full as NSString).length, budget: 1_500)
+        #expect(endSlice.count <= 1_500)
         #expect(endSlice.contains("cabin wifi"))
 
         // Caret in the middle captures surrounding text on both sides.

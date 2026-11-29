@@ -12,6 +12,7 @@ struct SourcePreviewView: View {
     let open: () -> Void
 
     private var passage: String {
+        if suggestion.evidence?.hasLiveMessageBody == true { return suggestion.unit.text }
         if suggestion.unit.text.isEmpty { return contacts?.displaySnippet(for: suggestion) ?? suggestion.snippet }
         return contacts?.displayText(suggestion.unit.text, for: suggestion.item) ?? suggestion.unit.text
     }
@@ -34,10 +35,10 @@ struct SourcePreviewView: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 12) {
                     if let evidence = suggestion.evidence {
-                        let text = contacts?.displayText(evidence.text, for: suggestion.item) ?? evidence.text
+                        let text = contacts?.displayEvidenceText(for: suggestion) ?? evidence.text
                         QuotedLine(line: MatchedLine(segments: [.init(text)]))
                     }
-                    else if let line = suggestion.line { QuotedLine(line: contacts?.displayLine(line, for: suggestion.item) ?? line) }
+                    else if let line = suggestion.line { QuotedLine(line: contacts?.displayLine(line, for: suggestion) ?? line) }
                     Text(passage.isEmpty ? "No readable passage is available. Open the original to view it." : passage)
                         .font(.system(size: 13)).lineSpacing(4).foregroundStyle(Theme.foreground)
                         .textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)

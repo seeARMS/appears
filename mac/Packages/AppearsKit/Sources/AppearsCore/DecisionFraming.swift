@@ -89,11 +89,11 @@ enum DecisionFraming {
             found += " Messages marked “in the open conversation” are from the conversation they are in now; messages marked “in another conversation” are from a different conversation. When the open conversation answers the question, prefer it over another conversation; otherwise an answer from another conversation still counts."
         }
         if kind == .looking {
-            let visible = clip(QueryBuilder.clean(context.visibleText), 2_000)
+            let visible = clip(QueryBuilder.clean(context.visibleText, allowQuotedFallback: true), 2_000)
             return visible.isEmpty ? found : found + "\nOn screen:\n" + visible
         }
         guard includeVisibleContext else { return found }
-        let visible = QueryBuilder.clean(context.visibleText)
+        let visible = QueryBuilder.clean(context.visibleText, allowQuotedFallback: true)
         guard !visible.isEmpty else { return found }
         let recent = visible.count <= 500 ? visible : "…" + String(visible.suffix(500))
         return found + "\nRecent context in this window:\n" + recent

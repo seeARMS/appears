@@ -181,14 +181,40 @@ public final class IndexStore: Sendable {
         migrator.registerMigration("v8-chat-id") { db in
             // Store Messages chat_id as a real integer column so scoped FTS and neighbour
             // lookups never decode JSON blobs via json_extract(CAST(message AS TEXT), ...).
+            // Only item_message_chat_modified is indexed: messageNeighbours range-scans it,
+            // while messageHits is always driven by FTS5 MATCH before joining item by rowid.
             try db.execute(sql: """
                 ALTER TABLE item ADD COLUMN chat_id INTEGER;
                 UPDATE item SET chat_id = json_extract(CAST(message AS TEXT), '$.chatID')
                     WHERE source = 'messages' AND message IS NOT NULL;
-                CREATE INDEX IF NOT EXISTS item_message_chat_created
-                    ON item(chat_id, created DESC) WHERE source = 'messages' AND never_show = 0;
                 CREATE INDEX IF NOT EXISTS item_message_chat_modified
                     ON item(chat_id, modified) WHERE source = 'messages' AND kind = 'message' AND never_show = 0;
+                """)
+        }
+        migrator.registerMigration("v9-extractor-refresh") { db in
+            // Re-queue only the exact existing rows affected by the relaxed Stage 2 extractor
+            // thresholds without forcing a full re-index of unchanged documents or textless photos.
+            try db.execute(sql: """
+                DROP INDEX IF EXISTS item_message_chat_created;
+                UPDATE item SET state = 0
+                WHERE source = 'file' AND (
+                    -- Previously rejected cropped screenshots (now 160x48+).
+                    (kind = 'image' AND state = 2)
+                    -- Previously indexed images or scanned PDF pages with 12..79 chars of stored OCR
+                    -- on an image unit that lacked a corresponding text unit at that locator.
+                    OR (state = 1 AND kind IN ('image', 'pdf') AND EXISTS (
+                        SELECT 1 FROM unit img
+                        WHERE img.item_id = item.id AND img.kind = 1 AND length(img.text) >= 12
+                          AND NOT EXISTS (
+                              SELECT 1 FROM unit txt
+                              WHERE txt.item_id = item.id AND txt.kind = 0 AND txt.locator = img.locator
+                          )
+                    ))
+                    -- Previously metadata-only fallback documents (e.g. itemized receipts caught by looksLikeData).
+                    OR (state = 1 AND kind = 'document' AND metadata_only = 0 AND EXISTS (
+                        SELECT 1 FROM unit u WHERE u.item_id = item.id AND u.locator = 'whole'
+                    ))
+                );
                 """)
         }
         return migrator

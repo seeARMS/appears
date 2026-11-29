@@ -32,11 +32,13 @@ struct RetrievalPlan {
 /// length or corpus-frequency threshold can erase an explicitly supplied qualifier.
 struct LexicalTerms {
     let terms: [String]
+    let counts: [String: Int]
     let weights: [String: Double]
 
     init(_ text: String, store: IndexStore) throws {
         terms = Array(Self.tokens(text).filter { !Self.filler.contains($0) }.prefix(32))
         let frequencies = try store.documentFrequencies(terms)
+        counts = frequencies.counts
         weights = Dictionary(uniqueKeysWithValues: terms.map {
             ($0, log(2 + Double(frequencies.total + 1) / Double((frequencies.counts[$0] ?? 0) + 1)))
         })
@@ -44,11 +46,13 @@ struct LexicalTerms {
 
     var fullText: String { terms.map { "\"\($0)\"" }.joined(separator: " OR ") }
 
-    /// The highest-IDF non-conversational terms for recency-ordered message lookups, so common
-    /// chat words ("just", "like", "not", "get") cannot fill every newest-first slot with noise.
+    /// The highest-IDF non-conversational terms that actually occur in the index, for
+    /// recency-ordered message lookups. Excludes absent (df == 0) terms so unmatched words
+    /// cannot fill all 6 slots and starve usable terms in the open conversation.
     var topIDFQuery: String {
-        let specific = terms.filter { !Self.recentQueryStopwords.contains($0) }
-        let pool = specific.isEmpty ? terms : specific
+        let indexed = terms.filter { (counts[$0] ?? 0) > 0 }
+        let specific = indexed.filter { !Self.recentQueryStopwords.contains($0) }
+        let pool = specific.isEmpty ? indexed : specific
         let top = pool.sorted { a, b in
             let left = weights[a] ?? 0, right = weights[b] ?? 0
             return left == right ? a < b : left > right

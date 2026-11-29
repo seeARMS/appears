@@ -223,9 +223,10 @@ public final class ContextReader {
         return CapturedContext(snapshot: snapshot, isPrivate: isPrivate, privacyUnknown: privacyUnknown, isSecure: isSecure)
     }
 
-    /// Reads up to `budget` characters around the user's caret in long editors so typing near
-    /// the bottom of a large note, email, or document is never truncated off.
-    static func readFocusedText(_ focused: AXUIElement, budget: Int = 8_000) -> String {
+    /// Reads up to `budget` characters around the user's caret in long editors. The 1,500-char
+    /// default fits inside both `QueryBuilder.denseBudget` (2,000) and `DecisionFraming`'s active
+    /// clip (1,500), so edits at the bottom of a long note or email are never cut off downstream.
+    static func readFocusedText(_ focused: AXUIElement, budget: Int = 1_500) -> String {
         if let total: Int = attribute(focused, kAXNumberOfCharactersAttribute), total > budget,
            let selectedRange = cfRangeAttribute(focused, kAXSelectedTextRangeAttribute) {
             let caret = max(0, min(total, selectedRange.location + selectedRange.length))
@@ -241,10 +242,8 @@ public final class ContextReader {
         if let selectedRange = cfRangeAttribute(focused, kAXSelectedTextRangeAttribute) {
             return sliceAroundCaret(value, caretUTF16: selectedRange.location + selectedRange.length, budget: budget)
         }
-        // Without caret metadata, keep the opening header and the trailing text where edits usually occur.
-        let headCount = budget / 5
-        let tailCount = budget - headCount - 1
-        return String(value.prefix(headCount)) + "\n" + String(value.suffix(tailCount))
+        // Without caret metadata, keep the trailing window where active edits usually occur.
+        return String(value.suffix(budget))
     }
 
     /// Pure helper for slicing a long string around a UTF-16 caret offset (unit-tested directly).

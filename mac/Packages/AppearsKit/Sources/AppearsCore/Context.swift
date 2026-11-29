@@ -76,14 +76,14 @@ public struct ContextSnapshot: Sendable, Codable, Equatable {
         return digest.prefix(12).map { String(format: "%02x", $0) }.joined()
     }
 
-    /// Identifies the current draft, selection, and visible text (up to the accessibility walk
-    /// budget, so scrolling or edits anywhere in the window invalidate stale results).
-    /// Hashed with a per-install salt so it can't be reversed into words.
+    /// Identifies the current draft and selection, plus the start of the window's text.
+    /// Hashed with a per-install salt so it can't be reversed into words. Keeping only the
+    /// opening prefix of `visibleText` avoids invalidating results when a timed AX tree walk
+    /// stops at slightly different tail nodes across captures of the same window.
     public func fingerprint(salt: String) -> String {
-        let visible = String(visibleText.prefix(12_000))
         let normalized = [bundleID, windowTitle, documentPath ?? "", url ?? "",
                           QueryBuilder.clean(focusedText),
-                          QueryBuilder.clean(selection), visible]
+                          QueryBuilder.clean(selection), String(visibleText.prefix(400))]
             .joined(separator: "\u{1F}")
             .lowercased()
             .filter { !$0.isWhitespace }

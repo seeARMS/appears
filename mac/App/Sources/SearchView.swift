@@ -214,7 +214,7 @@ private struct SearchResultRow: View {
         let evidence = SuggestionEvidence(
             suggestion, terms: queryTerms, style: .search,
             sourceText: contacts.displayText(source, for: suggestion.item),
-            evidenceText: suggestion.evidence.map { contacts.displayText($0.text, for: suggestion.item) }
+            evidenceText: contacts.displayEvidenceText(for: suggestion)
         )
         Button(action: open) {
             HStack(alignment: .top, spacing: 12) {
@@ -259,7 +259,7 @@ private struct SearchResultRow: View {
             Button("Open", action: open)
             if suggestion.item.fileURL != nil { Button("Show in Finder", action: reveal) }
             else { Button("Preview passage", action: preview) }
-            if let line = suggestion.line { Button("Copy Line") { contacts.displayLine(line, for: suggestion.item).copyToPasteboard() } }
+            if let line = suggestion.line { Button("Copy Line") { contacts.displayLine(line, for: suggestion).copyToPasteboard() } }
         }
         .task(id: suggestion.id) {
             if suggestion.item.source == .messages { await contacts.refresh() }
@@ -269,7 +269,7 @@ private struct SearchResultRow: View {
 
     private func excerpt(_ evidence: SuggestionEvidence) -> AttributedString {
         let segments = suggestion.evidence != nil ? evidence.segments
-            : suggestion.line.map { contacts.displayLine($0, for: suggestion.item).segments } ?? evidence.segments
+            : suggestion.line.map { contacts.displayLine($0, for: suggestion).segments } ?? evidence.segments
         return segments.reduce(into: AttributedString()) { text, segment in
             var run = AttributedString(segment.text)
             if segment.emphasized {

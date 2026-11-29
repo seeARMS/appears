@@ -213,7 +213,7 @@ public struct Recall: Sendable {
         if hasText, plan.hasActiveText, !plan.isSelection, let surrounding = plan.surrounding {
             let title = QueryBuilder.cleanTitle(surrounding.windowTitle, app: surrounding.appName)
             let recipients = surrounding.recipients.joined(separator: ", ")
-            let visible = QueryBuilder.clean(surrounding.visibleText)
+            let visible = QueryBuilder.clean(surrounding.visibleText, allowQuotedFallback: true)
             let recentVisible = visible.count <= 600 ? visible : String(visible.suffix(600))
             var extras: [String] = []
             if !title.isEmpty { extras.append(title) }
@@ -382,9 +382,18 @@ public struct Recall: Sendable {
         var admittedIDs = Set<Int64>()
         let discoveryVectors = ranksPassages ? try storedVectors(for: distinct.map(\.unit.id)) : [:]
         var redundancy: [Int64: Double] = [:]
-        func admit(_ results: [Suggestion], limit: Int) throws {
+        func recordAdmitted(_ next: Suggestion) {
+            admittedIDs.insert(next.id)
+            shortlist.append(next)
+            if let selected = discoveryVectors[next.unit.id] {
+                for (id, vector) in discoveryVectors {
+                    redundancy[id] = max(redundancy[id] ?? 0, Double(VectorMath.dot(selected, vector)))
+                }
+            }
+        }
+        func admit(_ results: [Suggestion], limit: Int, capacity: Int = PassageSelector.maximumCandidates) throws {
             let top = max(results.first?.score ?? 1, .leastNormalMagnitude)
-            for _ in 0..<limit where shortlist.count < PassageSelector.maximumCandidates {
+            for _ in 0..<limit where shortlist.count < capacity {
                 try Task.checkCancellation()
                 let next = results.filter { !admittedIDs.contains($0.id) }.max { a, b in
                     func value(_ candidate: Suggestion) -> Double {
@@ -395,13 +404,7 @@ public struct Recall: Sendable {
                     return left == right ? a.id > b.id : left < right
                 }
                 guard let next else { break }
-                admittedIDs.insert(next.id)
-                shortlist.append(next)
-                if let selected = discoveryVectors[next.unit.id] {
-                    for (id, vector) in discoveryVectors {
-                        redundancy[id] = max(redundancy[id] ?? 0, Double(VectorMath.dot(selected, vector)))
-                    }
-                }
+                recordAdmitted(next)
             }
         }
         let chats = Set(context.messageChatIDs ?? [])
@@ -412,9 +415,13 @@ public struct Recall: Sendable {
             }
         }
         if plan.hasActiveText {
+            // Reserve up to 4 shortlist seats for the contextual route so a full primary/scoped
+            // shortlist cannot starve the strongest contextual matches of a generic draft.
+            let contextualReserve = contextualScoreByItem.isEmpty ? 0 : 4
+            let primaryCapacity = max(8, PassageSelector.maximumCandidates - contextualReserve)
             // The open conversation gets its own route rather than a score multiplier, and
             // global coverage comes first.
-            try admit(distinct, limit: 8)
+            try admit(distinct, limit: 8, capacity: primaryCapacity)
             if ranksPassages {
                 // Aggregate topic similarity can bury the only match for a specific
                 // clue. Give each of the rarest query terms bounded representation.
@@ -427,21 +434,28 @@ public struct Recall: Sendable {
                 }.prefix(8)
                 for clue in clues {
                     let represented = shortlist.filter { tokens[$0.id]?.contains(clue) == true }.count
-                    try admit(distinct.filter { tokens[$0.id]?.contains(clue) == true }, limit: max(0, 2 - represented))
+                    try admit(distinct.filter { tokens[$0.id]?.contains(clue) == true }, limit: max(0, 2 - represented), capacity: primaryCapacity)
                 }
             }
             let recentIDs = Set(recentHits.compactMap { units[$0.unitID]?.itemID })
-            try admit(distinct.filter { recentIDs.contains($0.id) }, limit: 8)
-            try admit(distinct.filter { chats.contains($0.item.message?.chatID ?? -1) }, limit: 8)
-            try admit(distinct.filter { connections[$0.unit.id] != nil }, limit: 8)
+            try admit(distinct.filter { recentIDs.contains($0.id) }, limit: 8, capacity: primaryCapacity)
+            try admit(distinct.filter { chats.contains($0.item.message?.chatID ?? -1) }, limit: 8, capacity: primaryCapacity)
+            try admit(distinct.filter { connections[$0.unit.id] != nil }, limit: 8, capacity: primaryCapacity)
             if !contextualScoreByItem.isEmpty {
+                // Admit directly in contextual similarity order (not primary-draft score order)
+                // so a generic draft cannot discard its strongest contextual candidate before passage refinement.
                 let contextualRanked = distinct
                     .filter { contextualScoreByItem[$0.id] != nil }
                     .sorted {
                         let l = contextualScoreByItem[$0.id] ?? -1, r = contextualScoreByItem[$1.id] ?? -1
                         return l == r ? $0.id < $1.id : l > r
                     }
-                try admit(contextualRanked, limit: 4)
+                var added = 0
+                for candidate in contextualRanked where !admittedIDs.contains(candidate.id)
+                    && added < contextualReserve && shortlist.count < PassageSelector.maximumCandidates {
+                    recordAdmitted(candidate)
+                    added += 1
+                }
             }
         }
         try admit(distinct, limit: PassageSelector.maximumCandidates - shortlist.count)

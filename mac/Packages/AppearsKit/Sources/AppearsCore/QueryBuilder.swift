@@ -46,7 +46,7 @@ public enum QueryBuilder {
     public static func build(_ context: ContextSnapshot, frequencies: ((([String]) -> (counts: [String: Int], total: Int))?) = nil) -> Query {
         let selection = clean(context.selection)
         let focused = clean(context.focusedText)
-        let visible = clean(context.visibleText)
+        let visible = clean(context.visibleText, allowQuotedFallback: true)
 
         // The selection says most clearly what you care about; then what you're writing; then
         // the window's title and the rest of what's visible.
@@ -127,9 +127,15 @@ public enum QueryBuilder {
     ]
 
     /// Drops what isn't the message: quoted replies, "On … wrote:" headers, signatures,
-    /// and runs of whitespace. When a message consists solely of a forwarded or quoted body
-    /// (nothing substantive above the quote header), falls back to reading the unquoted body.
+    /// and runs of whitespace.
     public static func clean(_ text: String) -> String {
+        clean(text, allowQuotedFallback: false)
+    }
+
+    /// Drops quoted replies and headers. When `allowQuotedFallback` is true (used only for visible
+    /// reading text, never focused compose editors) and nothing precedes a forwarded/quoted block,
+    /// falls back to reading the unquoted body.
+    public static func clean(_ text: String, allowQuotedFallback: Bool) -> String {
         guard !text.isEmpty else { return "" }
         let rawLines = text.split(separator: "\n", omittingEmptySubsequences: false)
         var lines: [Substring] = []
@@ -147,10 +153,7 @@ public enum QueryBuilder {
             lines.append(line)
         }
         let cleaned = normalizeWhitespace(lines.joined(separator: "\n"))
-        // Only fall back to the quoted/forwarded body when there is no new text at all above it;
-        // a short reply ("Yes", "Thanks!") must still drop the quoted thread so old text never
-        // becomes part of the user's active draft.
-        if !cleaned.isEmpty || !sawQuotedOrForwarded { return cleaned }
+        if !allowQuotedFallback || !cleaned.isEmpty || !sawQuotedOrForwarded { return cleaned }
 
         // Reading a forwarded email or quoted message with no new text above it: strip the
         // quote markers and headers rather than returning nothing.
