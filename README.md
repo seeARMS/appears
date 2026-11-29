@@ -88,7 +88,7 @@ Appears reads your screen, so "trust us" isn't good enough. Each promise below i
 
 - **Nothing about your screen is stored.** What's on screen, and your calendar events, are read in memory and dropped. The journal of what you opened or dismissed keeps item ids, scores and a salted fingerprint, never text.
 - **Sensitive windows are never read:** password managers, Keychain Access, System Settings, secure text fields, and private browser windows. Safari can't say whether a window is private, so ambient mode skips Safari unless you turn it on.
-- **Silence is the default.** The menu bar ring and dot rotate continuously while a result waits, taking four seconds per full turn. Opening or clearing it stops the motion; macOS Reduce Motion keeps the mark still. Settings → Suggestions → Alert style also offers a still dot or an optional silent toast with the match's title and evidence. The toast disappears after eight seconds (longer while hovered); click it to see related results. Toasts stay in memory and never enter Notification Center.
+- **Silence is the default.** The menu bar ring and dot rotate briefly when a result arrives (two four-second turns), then rest on the still dot until you open or clear it; macOS Reduce Motion and Low Power Mode keep the mark still. Settings → Suggestions → Alert style also offers a still dot or an optional silent toast with the match's title and evidence. The toast disappears after eight seconds (longer while hovered); click it to see related results. Toasts stay in memory and never enter Notification Center.
 - **No analytics, telemetry or crash reporting**, in the app or on the site.
 
 Check the engine's entitlements and the app's imports on any build:
@@ -130,7 +130,7 @@ The on-device models download in the background while you go through setup: the 
 2. **Index.** The engine embeds text, PDF pages and images with Google's [EmbeddingGemma 2](https://huggingface.co/google/embeddinggemma-2) on [MLX](https://github.com/ml-explore/mlx-swift), into one vector space, next to an FTS5 full-text index.
 3. **Retrieval.** A selection or draft is searched independently of the surrounding window, keeping meaningful words regardless of their part of speech. Global vector and full-text searches run alongside a conversation search when Messages can be resolved to one identity. Surrounding text helps discover candidates. Each candidate's exact source passage is read, and up to 15 of them, chosen for variety, go on to the answer model.
 4. **Deciding.** The answer model, H2O.ai's [H2O-Lightning-4B](https://huggingface.co/h2oai/h2o-lightning-4b) (built on Qwen3.5-4B, run 4-bit on MLX), reads what you're asking or doing together with the candidates and says which one answers, or that none does, with a probability for each. That probability orders the results and fills each one's ring. It's told which conversation you have open; a picture with no words stays undecided.
-5. **When to speak.** By default, Appears looks after one second in a window, document or conversation, or a one-second pause in typing. You can choose a longer wait in Settings → Suggestions. It marks the ring only when the answer model is sure that one of the results is what's needed (0.8 by default), at most once a minute, and never twice for the same item in the same document or conversation.
+5. **When to speak.** By default, Appears looks after three seconds in a window, document or conversation, or a two-second pause in typing. You can adjust that wait in Settings → Suggestions. Ambient lookups pause during the one-minute gap after a signal, in Low Power Mode, and under heavy thermal pressure (asking and typed search still work any time). It marks the ring only when the answer model is sure that one of the results is what's needed (0.8 by default), at most once a minute, and never twice for the same item in the same document or conversation.
 
 <details>
 <summary><strong>The details</strong></summary>
@@ -161,7 +161,7 @@ Clicking the ring or pressing the shortcut shows up to ten results in a scrollin
 
 #### Ambient timing
 
-Typing cancels the reading timer, and short composed questions can search too. Unchanged text isn't searched again, and answers for an earlier draft are discarded. Signals are at least one minute apart, with no hourly cap; searches still run during that minute, and a one-shot timer revalidates the latest result when the gap expires. Ignoring the dot or closing the panel adds no penalty. Explicitly hiding an item suppresses it in that context without slowing other suggestions. "Log only" mode records what it would have shown, without showing it.
+Typing cancels the reading timer, and short composed questions can search too. Unchanged text isn't searched again, and answers for an earlier draft are cancelled and discarded. Signals are at least one minute apart, with no hourly cap; ambient lookups wait until that minute has elapsed (and pause in Low Power Mode or heavy thermal pressure) instead of burning GPU time for results that can't surface yet. Ignoring the dot or closing the panel adds no penalty. Explicitly hiding an item suppresses it in that context without slowing other suggestions. "Log only" mode records what it would have shown, without showing it.
 
 #### Meetings
 

@@ -174,16 +174,27 @@ public struct FileScanner: Sendable {
     }
 
     /// Ignore directory noise from skipped trees, while allowing explicitly included roots.
+    /// Rejects by cheap path/name rules first so FSEvents bursts in Library/node_modules/DerivedData
+    /// don't hammer the filesystem with `.git` and `isPackage` syscalls.
     func shouldWatchFolder(_ path: String) -> Bool {
         guard !isExcluded(path) else { return false }
+        var chain: [URL] = []
         var folder = URL(filePath: path)
+        var reachedRoot = false
         while folder.path.count > 1 {
-            if roots.contains(folder.path) { return true }
-            if !shouldEnter(folder, isRoot: false) { return false }
-            if (try? folder.resourceValues(forKeys: [.isPackageKey]).isPackage) == true { return false }
+            if roots.contains(folder.path) { reachedRoot = true; break }
+            if !shouldEnter(folder, isRoot: false, checkRepository: false) { return false }
+            chain.append(folder)
             folder.deleteLastPathComponent()
         }
-        return false
+        guard reachedRoot else { return false }
+        for ancestor in chain {
+            if FileManager.default.fileExists(atPath: ancestor.appending(path: ".git").path), !isUnderInclude(ancestor.path) {
+                return false
+            }
+            if (try? ancestor.resourceValues(forKeys: [.isPackageKey]).isPackage) == true { return false }
+        }
+        return true
     }
 
     /// Walks every root, or just the changed directories, with the same skip rules.
@@ -244,7 +255,9 @@ public struct FileScanner: Sendable {
     }
 
     /// Unlike `item(at:)`, distinguishes an unreadable path from a deleted or skipped one.
-    func readItem(at url: URL) throws -> Item? {
+    /// Pass `dataFolderCache` across a batch of changed files to avoid enumerating the same parent
+    /// directory once per file.
+    func readItem(at url: URL, dataFolderCache: inout [String: Bool]) throws -> Item? {
         // File events include every compiler output and app data file. Reject paths we
         // would skip before asking FileProvider and the filesystem for their metadata.
         guard let kind = Self.kind(forExtension: url.pathExtension),
@@ -253,9 +266,18 @@ public struct FileScanner: Sendable {
         let parent = folder
         while folder.path.count > 1 {
             if roots.contains(folder.path) {
-                if Self.plainTextExtensions.contains(url.pathExtension.lowercased()),
-                   let siblings = try? FileManager.default.contentsOfDirectory(at: parent, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles]),
-                   isDataFolder(parent, children: siblings) { return nil }
+                if Self.plainTextExtensions.contains(url.pathExtension.lowercased()) {
+                    let isData: Bool
+                    if let cached = dataFolderCache[parent.path] {
+                        isData = cached
+                    } else if let siblings = try? FileManager.default.contentsOfDirectory(at: parent, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles]) {
+                        isData = isDataFolder(parent, children: siblings)
+                        dataFolderCache[parent.path] = isData
+                    } else {
+                        isData = false
+                    }
+                    if isData { return nil }
+                }
                 let values: URLResourceValues
                 do { values = try url.resourceValues(forKeys: Set(Self.keys)) }
                 catch let error as CocoaError where error.code == .fileNoSuchFile || error.code == .fileReadNoSuchFile {
@@ -273,6 +295,11 @@ public struct FileScanner: Sendable {
             folder.deleteLastPathComponent()
         }
         return nil
+    }
+
+    func readItem(at url: URL) throws -> Item? {
+        var cache: [String: Bool] = [:]
+        return try readItem(at: url, dataFolderCache: &cache)
     }
 
     /// Whether a folder is a data dump: lots of plain-text files side by side.

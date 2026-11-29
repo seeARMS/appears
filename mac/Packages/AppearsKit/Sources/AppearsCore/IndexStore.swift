@@ -38,6 +38,7 @@ public final class IndexStore: Sendable {
             var config = Configuration()
             config.label = "index.sqlite (read-only)"
             config.readonly = true
+            config.busyMode = .timeout(5)
             pool = try DatabasePool(path: url.path, configuration: config)
             hasStatusCounts = try pool.read { try $0.tableExists("item_count") && $0.tableExists("unit_count") }
             return
@@ -51,6 +52,7 @@ public final class IndexStore: Sendable {
         var config = Configuration()
         config.label = "index.sqlite"
         config.foreignKeysEnabled = true
+        config.busyMode = .timeout(5)
         pool = try DatabasePool(path: url.path, configuration: config)
         try Self.migrator.migrate(pool)
         hasStatusCounts = true
@@ -168,6 +170,11 @@ public final class IndexStore: Sendable {
                 ) WHERE source = 'messages';
                 """)
         }
+        migrator.registerMigration("v7-perf-indexes") { db in
+            try db.execute(sql: """
+                CREATE INDEX IF NOT EXISTS item_never_show ON item(id) WHERE never_show = 1;
+                """)
+        }
         return migrator
     }
 
@@ -212,41 +219,60 @@ public final class IndexStore: Sendable {
     @discardableResult
     public func record(_ item: Item, signature: String) throws -> (id: Int64, needsIndexing: Bool) {
         try pool.write { db in
-            if let row = try Row.fetchOne(
-                db, sql: "SELECT id, signature, state FROM item WHERE path = ?", arguments: [item.path]
-            ) {
-                let id: Int64 = row["id"]
-                let unchanged = (row["signature"] as String) == signature
-                // Spotlight's last-used date can move without the file changing.
-                try db.execute(
-                    sql: """
-                        UPDATE item SET title = ?, kind = ?, size = ?, created = ?, modified = ?,
-                            last_used = MAX(COALESCE(last_used, 0), COALESCE(?, 0)), metadata_only = ?,
-                            message = ?, signature = ?, state = CASE WHEN ? THEN state ELSE 0 END
-                        WHERE id = ?
-                        """,
-                    arguments: [
-                        item.title, item.kind.rawValue, item.size, item.created.timeIntervalSince1970,
-                        item.modified.timeIntervalSince1970, item.lastUsed?.timeIntervalSince1970,
-                        item.metadataOnly, try item.message.map { try JSONEncoder().encode($0) }, signature, unchanged, id,
-                    ]
-                )
-                return (id, !unchanged || (row["state"] as Int) == 0)
+            let encoder = JSONEncoder()
+            return try Self.recordUnlocked(item, signature: signature, encoder: encoder, in: db)
+        }
+    }
+
+    /// Records many items inside a single write transaction to avoid opening thousands of
+    /// individual SQLite transactions during scans.
+    func recordBatch(_ entries: [(item: Item, signature: String)]) throws {
+        guard !entries.isEmpty else { return }
+        for batch in entries.chunked(500) {
+            try pool.write { db in
+                let encoder = JSONEncoder()
+                for entry in batch {
+                    _ = try Self.recordUnlocked(entry.item, signature: entry.signature, encoder: encoder, in: db)
+                }
             }
+        }
+    }
+
+    private static func recordUnlocked(_ item: Item, signature: String, encoder: JSONEncoder, in db: Database) throws -> (id: Int64, needsIndexing: Bool) {
+        if let row = try Row.fetchOne(
+            db, sql: "SELECT id, signature, state FROM item WHERE path = ?", arguments: [item.path]
+        ) {
+            let id: Int64 = row["id"]
+            let unchanged = (row["signature"] as String) == signature
+            // Spotlight's last-used date can move without the file changing.
             try db.execute(
                 sql: """
-                    INSERT INTO item (source, path, kind, title, size, created, modified, last_used,
-                                      metadata_only, signature, message)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    UPDATE item SET title = ?, kind = ?, size = ?, created = ?, modified = ?,
+                        last_used = MAX(COALESCE(last_used, 0), COALESCE(?, 0)), metadata_only = ?,
+                        message = ?, signature = ?, state = CASE WHEN ? THEN state ELSE 0 END
+                    WHERE id = ?
                     """,
                 arguments: [
-                    item.source.rawValue, item.path, item.kind.rawValue, item.title, item.size,
-                    item.created.timeIntervalSince1970, item.modified.timeIntervalSince1970,
-                    item.lastUsed?.timeIntervalSince1970, item.metadataOnly, signature, try item.message.map { try JSONEncoder().encode($0) },
+                    item.title, item.kind.rawValue, item.size, item.created.timeIntervalSince1970,
+                    item.modified.timeIntervalSince1970, item.lastUsed?.timeIntervalSince1970,
+                    item.metadataOnly, try item.message.map { try encoder.encode($0) }, signature, unchanged, id,
                 ]
             )
-            return (db.lastInsertedRowID, true)
+            return (id, !unchanged || (row["state"] as Int) == 0)
         }
+        try db.execute(
+            sql: """
+                INSERT INTO item (source, path, kind, title, size, created, modified, last_used,
+                                  metadata_only, signature, message)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+            arguments: [
+                item.source.rawValue, item.path, item.kind.rawValue, item.title, item.size,
+                item.created.timeIntervalSince1970, item.modified.timeIntervalSince1970,
+                item.lastUsed?.timeIntervalSince1970, item.metadataOnly, signature, try item.message.map { try encoder.encode($0) },
+            ]
+        )
+        return (db.lastInsertedRowID, true)
     }
 
     /// Items waiting for their content to be indexed, in the order the indexer should take
@@ -264,10 +290,15 @@ public final class IndexStore: Sendable {
     public func items(ids: [Int64]) throws -> [Int64: Item] {
         guard !ids.isEmpty else { return [:] }
         return try pool.read { db in
-            let rows = try Row.fetchAll(
-                db, sql: "SELECT * FROM item WHERE id IN (\(ids.map(String.init).joined(separator: ",")))"
-            )
-            return Dictionary(uniqueKeysWithValues: rows.map { (($0["id"] as Int64), Self.item($0)) })
+            var result: [Int64: Item] = [:]
+            result.reserveCapacity(ids.count)
+            for batch in Array(Set(ids)).chunked(500) {
+                let list = batch.map(String.init).joined(separator: ",")
+                for row in try Row.fetchAll(db, sql: "SELECT * FROM item WHERE id IN (\(list))") {
+                    result[row["id"]] = Self.item(row)
+                }
+            }
+            return result
         }
     }
 
@@ -336,11 +367,28 @@ public final class IndexStore: Sendable {
         }
     }
 
+    /// Lightweight metadata for incremental Apple Notes scans without gunzipping unchanged notes.
+    func noteRecords() throws -> [String: (id: Int64, title: String, modified: Date, signature: String)] {
+        try pool.read { db in
+            var result: [String: (id: Int64, title: String, modified: Date, signature: String)] = [:]
+            let rows = try Row.fetchCursor(db, sql: "SELECT id, path, title, modified, signature FROM item WHERE source = 'notes'")
+            while let row = try rows.next() {
+                result[row["path"]] = (row["id"], row["title"], Date(timeIntervalSince1970: row["modified"]), row["signature"])
+            }
+            return result
+        }
+    }
+
     func messageRecords(rowID: Int64) throws -> [String: (id: Int64, signature: String)] {
         try pool.read { db in
+            let base = MessagesReader.path(rowID)
             var result: [String: (id: Int64, signature: String)] = [:]
-            for row in try Row.fetchAll(db, sql: "SELECT id, path, signature FROM item WHERE source = 'messages' AND (path = ? OR path GLOB ?)",
-                                        arguments: [MessagesReader.path(rowID), MessagesReader.path(rowID) + ":photo:*"]) {
+            // Two indexable seeks on item_source_path instead of a bound `GLOB ?` full scan.
+            for row in try Row.fetchAll(db, sql: """
+                SELECT id, path, signature FROM item WHERE source = 'messages' AND path = ?
+                UNION ALL
+                SELECT id, path, signature FROM item WHERE source = 'messages' AND path >= ? AND path < ?
+                """, arguments: [base, base + ":photo:", base + ":photo;"]) {
                 result[row["path"]] = (row["id"], row["signature"])
             }
             return result
@@ -348,10 +396,15 @@ public final class IndexStore: Sendable {
     }
 
     func markMessagesPending(rowIDs: [Int64]) throws {
+        let unique = Set(rowIDs)
+        guard !unique.isEmpty else { return }
         try pool.write { db in
-            for rowID in Set(rowIDs) {
-                try db.execute(sql: "UPDATE item SET state = 0 WHERE source = 'messages' AND (path = ? OR path GLOB ?)",
-                               arguments: [MessagesReader.path(rowID), MessagesReader.path(rowID) + ":photo:*"])
+            for rowID in unique {
+                let base = MessagesReader.path(rowID)
+                try db.execute(sql: "UPDATE item SET state = 0 WHERE source = 'messages' AND path = ?",
+                               arguments: [base])
+                try db.execute(sql: "UPDATE item SET state = 0 WHERE source = 'messages' AND path >= ? AND path < ?",
+                               arguments: [base + ":photo:", base + ":photo;"])
             }
         }
     }
@@ -377,10 +430,11 @@ public final class IndexStore: Sendable {
         return try pool.read { db in
             var ids: [Int64] = []
             for prefix in prefixes {
-                let folder = prefix.hasSuffix("/") ? prefix : prefix + "/"
+                let base = prefix.hasSuffix("/") ? String(prefix.dropLast()) : prefix
+                // Binary range on UNIQUE(path): '/' + 1 == '0' in ASCII.
                 ids += try Int64.fetchAll(
-                    db, sql: "SELECT id FROM item WHERE substr(path, 1, ?) = ?",
-                    arguments: [folder.count, folder]
+                    db, sql: "SELECT id FROM item WHERE path >= ? AND path < ?",
+                    arguments: [base + "/", base + "0"]
                 )
             }
             return ids
@@ -443,45 +497,105 @@ public final class IndexStore: Sendable {
         itemID: Int64, title: String, units: [(unit: Unit, vector: [Float])], signature: String? = nil
     ) throws -> (added: [Unit], removed: [Int64]) {
         try pool.write { db in
-            if let signature {
-                guard try String.fetchOne(db, sql: "SELECT signature FROM item WHERE id = ? AND state = 0", arguments: [itemID]) == signature
-                else { return ([], []) }
-            }
-            let removed = try Int64.fetchAll(db, sql: "SELECT id FROM unit WHERE item_id = ?", arguments: [itemID])
-            try db.execute(sql: "DELETE FROM unit WHERE item_id = ?", arguments: [itemID])
-            var added: [Unit] = []
-            // A screenshot's or scanned page's OCR text is often also a text unit. Its words go
-            // in the full-text index once, under the text unit, or they'd look twice as common.
-            let texts = Set(units.filter { $0.unit.kind == .text }.map { [$0.unit.locator.encoded, $0.unit.text] })
-            for (unit, vector) in units {
-                try db.execute(
-                    sql: "INSERT INTO unit (item_id, kind, locator, text, vector) VALUES (?, ?, ?, ?, ?)",
-                    arguments: [itemID, unit.kind.rawValue, unit.locator.encoded, unit.text, Self.blob(vector)]
-                )
-                let id = db.lastInsertedRowID
-                if unit.kind == .text || !texts.contains([unit.locator.encoded, unit.text]) {
-                    try db.execute(
-                        sql: "INSERT INTO unit_fts (rowid, title, text) VALUES (?, ?, ?)",
-                        arguments: [id, title, unit.text]
-                    )
-                }
-                var stored = unit
-                stored.id = id
-                stored.itemID = itemID
-                added.append(stored)
-            }
-            try db.execute(sql: "UPDATE item SET state = 1 WHERE id = ?", arguments: [itemID])
-            return (added, removed)
+            try Self.replaceUnitsUnlocked(itemID: itemID, title: title, units: units, signature: signature, in: db)
         }
+    }
+
+    /// Replaces units for multiple items inside one write transaction (e.g. a Messages text batch).
+    func replaceUnitsBatch(
+        _ entries: [(itemID: Int64, path: String, title: String, units: [(unit: Unit, vector: [Float])], signature: String?)]
+    ) throws -> [(added: [Unit], removed: [Int64], vectors: [[Float]])] {
+        guard !entries.isEmpty else { return [] }
+        return try pool.write { db in
+            var results: [(added: [Unit], removed: [Int64], vectors: [[Float]])] = []
+            results.reserveCapacity(entries.count)
+            for entry in entries {
+                guard try Int64.fetchOne(db, sql: "SELECT id FROM item WHERE path = ?", arguments: [entry.path]) == entry.itemID else {
+                    continue
+                }
+                let (added, removed) = try Self.replaceUnitsUnlocked(
+                    itemID: entry.itemID, title: entry.title, units: entry.units, signature: entry.signature, in: db
+                )
+                results.append((added, removed, entry.units.map(\.vector)))
+            }
+            return results
+        }
+    }
+
+    private static func replaceUnitsUnlocked(
+        itemID: Int64, title: String, units: [(unit: Unit, vector: [Float])], signature: String?, in db: Database
+    ) throws -> (added: [Unit], removed: [Int64]) {
+        if let signature {
+            guard try String.fetchOne(db, sql: "SELECT signature FROM item WHERE id = ? AND state = 0", arguments: [itemID]) == signature
+            else { return ([], []) }
+        }
+        let removed = try Int64.fetchAll(db, sql: "SELECT id FROM unit WHERE item_id = ?", arguments: [itemID])
+        try db.execute(sql: "DELETE FROM unit WHERE item_id = ?", arguments: [itemID])
+        var added: [Unit] = []
+        // A screenshot's or scanned page's OCR text is often also a text unit. Its words go
+        // in the full-text index once, under the text unit, or they'd look twice as common.
+        let texts = Set(units.filter { $0.unit.kind == .text }.map { [$0.unit.locator.encoded, $0.unit.text] })
+        for (unit, vector) in units {
+            try db.execute(
+                sql: "INSERT INTO unit (item_id, kind, locator, text, vector) VALUES (?, ?, ?, ?, ?)",
+                arguments: [itemID, unit.kind.rawValue, unit.locator.encoded, unit.text, Self.blob(vector)]
+            )
+            let id = db.lastInsertedRowID
+            if unit.kind == .text || !texts.contains([unit.locator.encoded, unit.text]) {
+                try db.execute(
+                    sql: "INSERT INTO unit_fts (rowid, title, text) VALUES (?, ?, ?)",
+                    arguments: [id, title, unit.text]
+                )
+            }
+            var stored = unit
+            stored.id = id
+            stored.itemID = itemID
+            added.append(stored)
+        }
+        try db.execute(sql: "UPDATE item SET state = 1 WHERE id = ?", arguments: [itemID])
+        return (added, removed)
     }
 
     public func units(ids: [Int64]) throws -> [Int64: Unit] {
         guard !ids.isEmpty else { return [:] }
         return try pool.read { db in
-            let rows = try Row.fetchAll(
-                db, sql: "SELECT id, item_id, kind, locator, text FROM unit WHERE id IN (\(ids.map(String.init).joined(separator: ",")))"
-            )
-            return Dictionary(uniqueKeysWithValues: rows.map { (($0["id"] as Int64), Self.unit($0)) })
+            var result: [Int64: Unit] = [:]
+            result.reserveCapacity(ids.count)
+            for batch in Array(Set(ids)).chunked(500) {
+                let list = batch.map(String.init).joined(separator: ",")
+                for row in try Row.fetchAll(db, sql: "SELECT id, item_id, kind, locator, text FROM unit WHERE id IN (\(list))") {
+                    result[row["id"]] = Self.unit(row)
+                }
+            }
+            return result
+        }
+    }
+
+    /// Batch lookup of items and their first `.text` unit by path, without reading vector BLOBs.
+    func textUnits(paths: [String]) throws -> [String: (item: Item, unit: Unit)] {
+        let unique = Array(Set(paths))
+        guard !unique.isEmpty else { return [:] }
+        return try pool.read { db in
+            var result: [String: (item: Item, unit: Unit)] = [:]
+            result.reserveCapacity(unique.count)
+            for batch in unique.chunked(400) {
+                let marks = Array(repeating: "?", count: batch.count).joined(separator: ",")
+                let rows = try Row.fetchAll(db, sql: """
+                    SELECT item.*, unit.id AS uid, unit.kind AS ukind, unit.locator, unit.text
+                    FROM item JOIN unit ON unit.item_id = item.id
+                    WHERE item.path IN (\(marks)) AND unit.kind = 0
+                    ORDER BY unit.id
+                    """, arguments: StatementArguments(Array(batch)))
+                for row in rows {
+                    let path: String = row["path"]
+                    guard result[path] == nil else { continue }
+                    let item = Self.item(row)
+                    let unit = Unit(id: row["uid"], itemID: item.id, kind: .text,
+                                    locator: Locator(encoded: row["locator"]), text: row["text"])
+                    result[path] = (item, unit)
+                }
+            }
+            return result
         }
     }
 
@@ -490,12 +604,20 @@ public final class IndexStore: Sendable {
     func unchangedVisibleUnits(_ versions: [(item: Item, unit: Unit)]) throws -> Set<Int64> {
         guard !versions.isEmpty else { return [] }
         return try pool.read { db in
-            let unitIDs = versions.map { String($0.unit.id) }.joined(separator: ",")
-            let itemIDs = versions.map { String($0.item.id) }.joined(separator: ",")
-            let unitRows = try Row.fetchAll(db, sql: "SELECT id, item_id, kind, locator, text FROM unit WHERE id IN (\(unitIDs))")
-            let itemRows = try Row.fetchAll(db, sql: "SELECT * FROM item WHERE id IN (\(itemIDs)) AND never_show = 0 AND state = 1")
-            let units = Dictionary(uniqueKeysWithValues: unitRows.map { (($0["id"] as Int64), Self.unit($0)) })
-            let items = Dictionary(uniqueKeysWithValues: itemRows.map { (($0["id"] as Int64), Self.item($0)) })
+            var units: [Int64: Unit] = [:]
+            var items: [Int64: Item] = [:]
+            for batch in Array(Set(versions.map(\.unit.id))).chunked(500) {
+                let list = batch.map(String.init).joined(separator: ",")
+                for row in try Row.fetchAll(db, sql: "SELECT id, item_id, kind, locator, text FROM unit WHERE id IN (\(list))") {
+                    units[row["id"]] = Self.unit(row)
+                }
+            }
+            for batch in Array(Set(versions.map(\.item.id))).chunked(500) {
+                let list = batch.map(String.init).joined(separator: ",")
+                for row in try Row.fetchAll(db, sql: "SELECT * FROM item WHERE id IN (\(list)) AND never_show = 0 AND state = 1") {
+                    items[row["id"]] = Self.item(row)
+                }
+            }
             return Set(versions.compactMap { expected in
                 guard units[expected.unit.id] == expected.unit, let current = items[expected.item.id],
                       current.path == expected.item.path, current.source == expected.item.source,
@@ -508,15 +630,25 @@ public final class IndexStore: Sendable {
         }
     }
 
-    /// Loads every stored vector into `index`.
+    /// Loads every stored vector into `index`, pre-reserving capacity under one write lock.
     public func loadVectors(into index: VectorIndex) throws {
         try pool.read { db in
-            let rows = try Row.fetchCursor(db, sql: "SELECT id, kind, vector FROM unit")
-            while let row = try rows.next() {
-                let data: Data = row["vector"]
-                let halves = data.withUnsafeBytes { Array($0.bindMemory(to: Float16.self)) }
-                guard halves.count == index.dimension else { continue }
-                index.upsert(id: row["id"], kind: UnitKind(rawValue: row["kind"]) ?? .text, halves: halves)
+            var textCount = 0
+            var imageCount = 0
+            for row in try Row.fetchAll(db, sql: "SELECT kind, count(*) AS n FROM unit GROUP BY kind") {
+                if row["kind"] as Int == UnitKind.image.rawValue { imageCount = row["n"] }
+                else { textCount += row["n"] as Int }
+            }
+            try index.loadBulk(textCapacity: textCount, imageCapacity: imageCount) { insert in
+                let rows = try Row.fetchCursor(db, sql: "SELECT id, kind, vector FROM unit")
+                while let row = try rows.next() {
+                    let data: Data = row["vector"]
+                    let id: Int64 = row["id"]
+                    let kind = UnitKind(rawValue: row["kind"]) ?? .text
+                    data.withUnsafeBytes { raw in
+                        insert(id, kind, raw.bindMemory(to: Float16.self))
+                    }
+                }
             }
         }
     }
@@ -557,12 +689,13 @@ public final class IndexStore: Sendable {
         guard !unitIDs.isEmpty else { return [:] }
         return try pool.read { db in
             var vectors: [Int64: [Float]] = [:]
-            let rows = try Row.fetchAll(
-                db, sql: "SELECT id, vector FROM unit WHERE id IN (\(unitIDs.map(String.init).joined(separator: ",")))"
-            )
-            for row in rows {
-                let data: Data = row["vector"]
-                vectors[row["id"]] = data.withUnsafeBytes { $0.bindMemory(to: Float16.self).map(Float.init) }
+            vectors.reserveCapacity(unitIDs.count)
+            for batch in Array(Set(unitIDs)).chunked(500) {
+                let list = batch.map(String.init).joined(separator: ",")
+                for row in try Row.fetchAll(db, sql: "SELECT id, vector FROM unit WHERE id IN (\(list))") {
+                    let data: Data = row["vector"]
+                    vectors[row["id"]] = data.withUnsafeBytes { $0.bindMemory(to: Float16.self).map(Float.init) }
+                }
             }
             return vectors
         }
@@ -638,7 +771,7 @@ public final class IndexStore: Sendable {
         let words = Array(Set(words))
         let terms = try stems(words)
         return try pool.read { db in
-            let total = try Int.fetchOne(db, sql: "SELECT count(*) FROM unit") ?? 0
+            let total = try Int.fetchOne(db, sql: hasStatusCounts ? "SELECT n FROM unit_count WHERE id = 1" : "SELECT count(*) FROM unit") ?? 0
             guard !terms.isEmpty else { return ([:], total) }
             var byTerm: [String: Int] = [:]
             for batch in Array(Set(terms.values)).chunked(400) {

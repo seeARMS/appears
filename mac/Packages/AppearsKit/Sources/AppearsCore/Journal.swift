@@ -96,7 +96,10 @@ public final class Journal: Sendable {
 
     public init(url: URL) throws {
         try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-        pool = try DatabasePool(path: url.path)
+        var config = Configuration()
+        config.label = "journal.sqlite"
+        config.busyMode = .timeout(5)
+        pool = try DatabasePool(path: url.path, configuration: config)
         var migrator = DatabaseMigrator()
         migrator.registerMigration("v1") { db in
             try db.execute(sql: """
@@ -120,6 +123,12 @@ public final class Journal: Sendable {
                     at REAL NOT NULL
                 );
                 CREATE INDEX outcome_entry ON outcome(entry_id);
+                """)
+        }
+        migrator.registerMigration("v2-at-indexes") { db in
+            try db.execute(sql: """
+                CREATE INDEX IF NOT EXISTS entry_at ON entry(at);
+                CREATE INDEX IF NOT EXISTS outcome_at ON outcome(at);
                 """)
         }
         try migrator.migrate(pool)
@@ -216,10 +225,10 @@ public final class Journal: Sendable {
             if calendarWithOutcome > 0 { stats.calendarPrecision = Double(calendarUseful) / Double(calendarWithOutcome) }
             // Shadow: did a later pull in the same context open the shadow's first pick?
             var shadowJudged = 0, shadowRight = 0
-            let pulls = entries.filter { $0.mode == "pull" }
+            let pullsByFingerprint = Dictionary(grouping: entries.filter { $0.mode == "pull" }, by: \.fingerprint)
             for shadow in entries where shadow.mode == "shadow" {
-                guard let first = shadow.items.first else { continue }
-                let later = pulls.filter { $0.fingerprint == shadow.fingerprint && $0.at >= shadow.at && $0.at - shadow.at < 3_600 }
+                guard let first = shadow.items.first, let candidates = pullsByFingerprint[shadow.fingerprint] else { continue }
+                let later = candidates.filter { $0.at >= shadow.at && $0.at - shadow.at < 3_600 }
                 let used = later.flatMap { (outcomes[$0.id] ?? []).filter { $0.outcome.isUseful }.map(\.item) }
                 guard !later.isEmpty, later.contains(where: { outcomes[$0.id] != nil }) else { continue }
                 shadowJudged += 1

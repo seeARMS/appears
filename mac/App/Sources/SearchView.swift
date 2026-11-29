@@ -5,11 +5,14 @@ import SwiftUI
 /// A typed search, distinct from the ambient panel: the query stays focused while arrows
 /// select results. Space is always a space; preview uses Command-Y.
 struct SearchView: View {
+    private static let idleGlyph = GlyphImage.image(for: .idle)
+
     @Bindable var model: SearchModel
     let close: () -> Void
     let finish: () -> Void
     let openSettings: () -> Void
     let resize: (CGSize) -> Void
+    @State private var lastIndexRefresh = Date.distantPast
 
     var body: some View {
         VStack(spacing: 0) {
@@ -42,8 +45,12 @@ struct SearchView: View {
         .onGeometryChange(for: CGSize.self, of: { $0.size }, action: resize)
         .onChange(of: model.app.modelDownload.phase) { model.refresh() }
         .onChange(of: model.app.status?.ready) { model.refresh() }
+        .onChange(of: model.query) { lastIndexRefresh = .distantPast }
         .onChange(of: model.app.status?.counts.indexedTotal) {
-            if model.results.isEmpty && !model.isSearching { model.refresh() }
+            guard model.results.isEmpty, !model.isSearching,
+                  Date().timeIntervalSince(lastIndexRefresh) >= 15 else { return }
+            lastIndexRefresh = Date()
+            model.refresh()
         }
         .onChange(of: model.app.settings.sources) { model.refresh(clearResults: true) }
     }
@@ -128,7 +135,7 @@ struct SearchView: View {
     private var footer: some View {
         HStack(spacing: 14) {
             HStack(spacing: 6) {
-                Image(nsImage: GlyphImage.image(for: .idle)).renderingMode(.template).frame(width: 14, height: 14)
+                Image(nsImage: Self.idleGlyph).renderingMode(.template).frame(width: 14, height: 14)
                 Button("Sources", action: openSettings).buttonStyle(.plain)
                     .help(model.app.readinessDetail)
             }
@@ -199,7 +206,7 @@ private struct SearchResultRow: View {
         self.preview = preview
         let words = query.components(separatedBy: CharacterSet.alphanumerics.inverted).filter { !$0.isEmpty }
         queryTerms = [query] + words
-        _thumbnail = State(initialValue: Thumbnails.cache[suggestion.item.id])
+        _thumbnail = State(initialValue: Thumbnails.cached(for: suggestion))
     }
 
     var body: some View {

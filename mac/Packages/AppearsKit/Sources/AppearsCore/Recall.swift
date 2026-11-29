@@ -1,5 +1,8 @@
 import Foundation
+import os
 import Synchronization
+
+private let recallLog = Logger(subsystem: "rs.appea.appears", category: "recall")
 
 public enum Trigger: String, Sendable, Codable {
     /// You asked: the hotkey or a click.
@@ -14,12 +17,15 @@ public struct RecallRequest: Sendable, Codable {
     public var limit: Int
     /// Items already shown for this context, so they don't come back.
     public var exclude: [Int64]
+    /// Optional cancellation token so newer ambient/pull lookups cancel stale engine work.
+    public var token: SearchToken?
 
-    public init(context: ContextSnapshot, trigger: Trigger, limit: Int = 3, exclude: [Int64] = []) {
+    public init(context: ContextSnapshot, trigger: Trigger, limit: Int = 3, exclude: [Int64] = [], token: SearchToken? = nil) {
         self.context = context
         self.trigger = trigger
         self.limit = limit
         self.exclude = exclude
+        self.token = token
     }
 }
 
@@ -267,7 +273,7 @@ public struct Recall: Sendable {
                   !excluded.contains(item.id), !neverShow.contains(item.id),
                   lexical.coverage(unit.text) > 0, seenAnchors.insert(item.id).inserted else { continue }
             let neighbours = try store.messageNeighbours(of: item)
-            let connectionVectors = try store.vectors(unitIDs: neighbours.map { $0.1.id } + [unit.id])
+            let connectionVectors = try storedVectors(for: neighbours.map { $0.1.id } + [unit.id])
             for (neighbour, text) in neighbours {
                 guard neighbour.id != item.id, !excluded.contains(neighbour.id), !neverShow.contains(neighbour.id),
                       abs(neighbour.created.timeIntervalSince(item.created)) <= 86_400,
@@ -280,7 +286,7 @@ public struct Recall: Sendable {
         }
         // Every discovered unit gets its actual primary-query similarity, including
         // lexical/scoped/expanded hits outside the vector top-k.
-        for (id, vector) in try store.vectors(unitIDs: Array(fused.keys.filter { cosine[$0] == nil })) {
+        for (id, vector) in try storedVectors(for: Array(fused.keys.filter { cosine[$0] == nil })) {
             cosine[id] = Double(VectorMath.dot(queryVector, vector))
         }
 
@@ -307,20 +313,13 @@ public struct Recall: Sendable {
 
         // Discovery order only: it decides which candidates get their passages read and reach
         // the decision model. It never claims that anything answers.
-        var scored: [(candidate: Candidate, score: Double, features: Features, matched: String?)] = []
-        for var candidate in candidates.values {
+        var scored: [(candidate: Candidate, score: Double, features: Features)] = []
+        scored.reserveCapacity(candidates.count)
+        for candidate in candidates.values {
             let item = candidate.item
             // Hard filters: what's open and what you've ruled out.
             if item.path == context.documentPath || excluded.contains(item.id) || neverShow.contains(item.id) { continue }
-            if !ranksPassages, item.source == .file,
-               let spotlight = LastUsed.date(path: item.path),
-               spotlight > (item.lastUsed ?? .distantPast) {
-                candidate.item.lastUsed = spotlight
-                try? store.touch(path: item.path, at: spotlight)
-            }
-            let days = max(0, now.timeIntervalSince(candidate.item.lastTouched) / 86_400)
-            let haystack = (candidate.unit.text + " " + item.title).lowercased()
-            let matched = query.matchable.first { haystack.contains($0) } ?? query.contextMatchable.first { haystack.contains($0) }
+            let days = max(0, now.timeIntervalSince(item.lastTouched) / 86_400)
             let unitCosine = cosine[candidate.unit.id] ?? 0
             let features = Features(cosine: unitCosine, daysSinceTouched: days, recallIntent: query.recallIntent)
             // A reply can omit every topic word. Its connected source supplies a
@@ -330,16 +329,17 @@ public struct Recall: Sendable {
             let discoveryCoverage = lexical.coverage((candidate.texts + supportUnits.map(\.text) + [item.title]).joined(separator: "\n"))
             // Rank fusion chose the candidates; their order is their own evidence.
             let score = max(0, discoveryCosine) * (1 + discoveryCoverage)
-            scored.append((candidate, score, features, matched))
+            scored.append((candidate, score, features))
         }
         scored.sort { $0.score == $1.score ? $0.candidate.item.id < $1.candidate.item.id : $0.score > $1.score }
 
         let question = passageQuestion
         let terms = query.matchable + query.contextMatchable + query.rareTerms
+        // Defer reason/snippet formatting until after final selection (at most 20 items) so we
+        // don't instantiate thousands of DateFormatters and regexes per lookup.
         let broad = scored.map { entry in
             Suggestion(item: entry.candidate.item, unit: entry.candidate.unit,
-                       reason: Self.reason(entry.candidate.item, unit: entry.candidate.unit, matched: entry.matched, query: query, now: now),
-                       snippet: Self.snippet(entry.candidate.unit.text, around: entry.matched ?? query.rareTerms.first),
+                       reason: "", snippet: "",
                        score: entry.score, confidence: 0, features: entry.features)
         }
         // Index-only lookups can collapse identical whole windows. With live source
@@ -353,7 +353,7 @@ public struct Recall: Sendable {
         // and connected follow-ups. One prolific global route cannot consume every slot.
         var shortlist: [Suggestion] = []
         var admittedIDs = Set<Int64>()
-        let discoveryVectors = ranksPassages ? try store.vectors(unitIDs: distinct.map(\.unit.id)) : [:]
+        let discoveryVectors = ranksPassages ? try storedVectors(for: distinct.map(\.unit.id)) : [:]
         var redundancy: [Int64: Double] = [:]
         func admit(_ results: [Suggestion], limit: Int) throws {
             let top = max(results.first?.score ?? 1, .leastNormalMagnitude)
@@ -409,8 +409,8 @@ public struct Recall: Sendable {
         if embedder.supportsPassageRefinement {
             ordered = try await passages.select(shortlist, query: queryVector, embedder: embedder,
                                                 store: store, messages: messages, excluded: excluded,
-                                                question: question, terms: terms, lexical: ranksPassages ? lexical : nil,
-                                                connections: connections)
+                                                neverShown: neverShow, question: question, terms: terms,
+                                                lexical: ranksPassages ? lexical : nil, connections: connections)
         } else {
             // For file-to-file similarity, the indexed unit itself is the exact text
             // scored by the stored vector. Preserve that evidence without new inference.
@@ -452,6 +452,7 @@ public struct Recall: Sendable {
             } catch {
                 // An unavailable or failing model leaves the results undecided: listed in
                 // discovery order, with no confidence and no ambient signal.
+                recallLog.error("Decision model failed: \(error.localizedDescription, privacy: .private)")
             }
             SearchTrace.current?.record(.decision, since: decisionStarted)
             // Hiding, unsending or editing a source while the model read it drops that result.
@@ -459,14 +460,22 @@ public struct Recall: Sendable {
         }
 
         let suggestions = ordered.prefix(request.limit).map { result in
+            let haystack = (result.unit.text + " " + result.item.title).lowercased()
+            let matched = query.matchable.first { haystack.contains($0) } ?? query.contextMatchable.first { haystack.contains($0) }
+            let reason = result.reason.isEmpty ? Self.reason(result.item, unit: result.unit, matched: matched, query: query, now: now) : result.reason
+            let snippet = result.snippet.isEmpty ? Self.snippet(result.unit.text, around: matched ?? query.rareTerms.first) : result.snippet
             // Passage refinement already formats its verified source range. Images and
             // stored-vector lookups need the original unit's line, but only after
             // selection: formatting every discovery candidate cannot affect ranking.
-            guard let question, result.evidence == nil || !embedder.supportsPassageRefinement else { return result }
-            return Suggestion(item: result.item, unit: result.unit, reason: result.reason, snippet: result.snippet,
+            let line: MatchedLine?
+            if let question, result.evidence == nil || !embedder.supportsPassageRefinement {
+                line = MatchedLine.find(in: result.unit.text, for: question, terms: terms)
+            } else {
+                line = result.line
+            }
+            return Suggestion(item: result.item, unit: result.unit, reason: reason, snippet: snippet,
                               score: result.score, confidence: result.confidence, features: result.features,
-                              line: MatchedLine.find(in: result.unit.text, for: question, terms: terms),
-                              evidence: result.evidence)
+                              line: line, evidence: result.evidence)
         }
         try Task.checkCancellation()
         return RecallResponse(
@@ -504,7 +513,7 @@ public struct Recall: Sendable {
         }
         let ranked = unique
         guard ranked.count > count else { return ranked }
-        let stored = try store.vectors(unitIDs: ranked.map(\.unit.id))
+        let stored = try storedVectors(for: ranked.map(\.unit.id))
         let passageVectors = passages.vectors(for: ranked)
         let vectors = ranked.map { passageVectors[$0.id] ?? stored[$0.unit.id] }
         let top = max(ranked.first?.score ?? 1, .leastNormalMagnitude)
@@ -585,6 +594,26 @@ public struct Recall: Sendable {
         Set(text.lowercased().split(whereSeparator: { !$0.isLetter && !$0.isNumber }).map(String.init).filter { $0.count >= 3 })
     }
 
+    /// Reads unit vectors from the in-memory `VectorIndex` first, falling back to SQLite only
+    /// for any IDs not yet present in memory.
+    private func storedVectors(for ids: [Int64]) throws -> [Int64: [Float]] {
+        guard !ids.isEmpty else { return [:] }
+        var loaded = vectors.vectors(for: ids)
+        let missing = ids.filter { loaded[$0] == nil }
+        if !missing.isEmpty {
+            for (id, vector) in try store.vectors(unitIDs: missing) {
+                loaded[id] = vector
+            }
+        }
+        return loaded
+    }
+
+    private static let monthYearFormatter = Mutex<DateFormatter>({
+        let formatter = DateFormatter()
+        formatter.dateFormat = "MMMM yyyy"
+        return formatter
+    }())
+
     /// One line on why: what matched, when you last had it, and where in it.
     static func reason(_ item: Item, unit: Unit, matched: String?, query: Query, now: Date) -> String {
         var parts: [String] = []
@@ -596,12 +625,12 @@ public struct Recall: Sendable {
         } else {
             parts.append(unit.kind == .image ? "Looks related" : "Related")
         }
-        let formatter = DateFormatter()
-        formatter.dateFormat = "MMMM yyyy"
-        if let used = item.lastUsed, used > item.modified {
-            parts.append("last opened \(formatter.string(from: used))")
+        let date = (item.lastUsed.map { $0 > item.modified ? $0 : nil } ?? nil)
+        let formatted = monthYearFormatter.withLock { $0.string(from: date ?? item.modified) }
+        if date != nil {
+            parts.append("last opened \(formatted)")
         } else {
-            parts.append("from \(formatter.string(from: item.modified))")
+            parts.append("from \(formatted)")
         }
         if let page = unit.locator.page { parts.append("page \(page)") }
         return parts.joined(separator: " · ")
@@ -609,7 +638,7 @@ public struct Recall: Sendable {
 
     /// About 160 characters of the unit's text, around the matched word if there is one.
     static func snippet(_ text: String, around term: String?) -> String {
-        let flat = text.replacingOccurrences(of: "\\s+", with: " ", options: .regularExpression)
+        let flat = text.split(whereSeparator: \.isWhitespace).joined(separator: " ")
         guard flat.count > 160 else { return flat }
         if let term, let range = flat.range(of: term, options: .caseInsensitive) {
             let start = flat.index(range.lowerBound, offsetBy: -60, limitedBy: flat.startIndex) ?? flat.startIndex

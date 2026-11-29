@@ -73,8 +73,8 @@ final class StatusController: NSObject, NSMenuItemValidation {
 
     private func updateAlert() {
         let style = model.settings.matchAlertStyle
-        glyphAnimator?.update(model.glyph, style: style)
         let waiting = model.waiting
+        glyphAnimator?.update(model.glyph, style: style, discoveryAt: waiting?.at)
         let isNew = waiting?.at != lastWaitingAt
         if isNew || waiting?.suggestions.first?.id != lastWaitingItemID || style != lastAlertStyle
             || model.glyph != .found || model.settings.ambientMode != .on || model.settings.isPaused {

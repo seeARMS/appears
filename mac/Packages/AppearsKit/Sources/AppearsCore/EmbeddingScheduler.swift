@@ -13,18 +13,18 @@ actor EmbeddingScheduler {
     private var busy = false
     private var waiters: [Waiter] = []
 
-    func run<T: Sendable>(priority: Priority, operation: @Sendable () async throws -> T) async throws -> T {
+    func run<T: Sendable>(priority: Priority, recordTrace: Bool = true, operation: @Sendable () async throws -> T) async throws -> T {
         let queued = ContinuousClock.now
         do { try await acquire(priority) }
         catch {
-            SearchTrace.current?.record(.embeddingQueue, since: queued)
+            if recordTrace { SearchTrace.current?.record(.embeddingQueue, since: queued) }
             throw error
         }
         defer { release() }
-        SearchTrace.current?.record(.embeddingQueue, since: queued)
+        if recordTrace { SearchTrace.current?.record(.embeddingQueue, since: queued) }
         try Task.checkCancellation()
         let started = ContinuousClock.now
-        defer { SearchTrace.current?.record(.embedding, since: started) }
+        defer { if recordTrace { SearchTrace.current?.record(.embedding, since: started) } }
         let result = try await operation()
         try Task.checkCancellation()
         return result
@@ -80,10 +80,20 @@ final class ScheduledEmbedder: Embedder, UnloadsVision {
     }
 
     func embed(documents: [EmbeddingDocument]) async throws -> [[Float]] {
-        var result: [[Float]] = []
-        for batch in documents.chunked(8) {
-            let documents = Array(batch)
-            result += try await scheduler.run(priority: .indexing) { try await self.base.embed(documents: documents) }
+        guard documents.count > 8 else {
+            return try await scheduler.run(priority: .indexing) { try await self.base.embed(documents: documents) }
+        }
+        // Length-bucket multi-batch document sets before padding into groups of 8 so one long
+        // document doesn't pad seven short ones to its token length.
+        let order = documents.indices.sorted {
+            documents[$0].title.count + documents[$0].text.count < documents[$1].title.count + documents[$1].text.count
+        }
+        var result = [[Float]](repeating: [], count: documents.count)
+        for chunk in order.chunked(8) {
+            let indices = Array(chunk)
+            let batch = indices.map { documents[$0] }
+            let embedded = try await scheduler.run(priority: .indexing) { try await self.base.embed(documents: batch) }
+            for (index, vector) in zip(indices, embedded) { result[index] = vector }
         }
         return result
     }
@@ -109,6 +119,30 @@ final class ScheduledEmbedder: Embedder, UnloadsVision {
 
     func unloadVision() async {
         guard let base = base as? any UnloadsVision else { return }
-        _ = try? await scheduler.run(priority: .indexing) { await base.unloadVision() }
+        _ = try? await scheduler.run(priority: .indexing, recordTrace: false) { await base.unloadVision() }
+    }
+
+    func releaseIdleMemory() async {
+        guard let base = base as? any UnloadsVision else { return }
+        _ = try? await scheduler.run(priority: .indexing, recordTrace: false) { await base.releaseIdleMemory() }
+    }
+}
+
+/// Serializes decision-model GPU work against embedding/indexing forwards through the same
+/// `EmbeddingScheduler`, preventing concurrent MLX streams and peak-memory spikes.
+final class ScheduledDecider: Decider {
+    let base: any Decider
+    let scheduler: EmbeddingScheduler
+    var modelID: String { base.modelID }
+
+    init(_ base: any Decider, scheduler: EmbeddingScheduler) {
+        self.base = base
+        self.scheduler = scheduler
+    }
+
+    func decide(_ request: DecisionRequest) async throws -> [Double] {
+        try await scheduler.run(priority: .interactive, recordTrace: false) {
+            try await self.base.decide(request)
+        }
     }
 }

@@ -27,6 +27,13 @@ final class AppModel {
     @ObservationIgnored private var policy = SurfacePolicy()
     @ObservationIgnored private var ambientLookups = AmbientLookupSchedule()
     @ObservationIgnored private var pullRevision = 0
+    @ObservationIgnored private let ambientSession = UUID()
+    @ObservationIgnored private var ambientLookupRevision: UInt64 = 0
+    @ObservationIgnored private let pullSession = UUID()
+    @ObservationIgnored private var pullLookupRevision: UInt64 = 0
+    @ObservationIgnored private let meetingSession = UUID()
+    @ObservationIgnored private var meetingLookupRevision: UInt64 = 0
+    @ObservationIgnored private var powerObservers: [NSObjectProtocol] = []
 
     enum Glyph: Equatable {
         case idle, working, found, paused, needsSetup
@@ -81,6 +88,7 @@ final class AppModel {
     @ObservationIgnored private var statusTask: Task<Void, Never>?
     @ObservationIgnored private var scanStatusTask: Task<Void, Never>?
     @ObservationIgnored private(set) var sourcesUpdate: Task<Void, Never>?
+    @ObservationIgnored private var meetingCheckTask: Task<Void, Never>?
     @ObservationIgnored private var meetingExpiry: Task<Void, Never>?
     private struct PendingAmbient {
         let id = UUID()
@@ -137,14 +145,35 @@ final class AppModel {
         return sources
     }
 
+    /// Pause automatic ambient lookups in Low Power Mode or under heavy thermal pressure;
+    /// explicit pulls and typed search still run on demand.
+    static var isAmbientThrottled: Bool {
+        let info = ProcessInfo.processInfo
+        if info.isLowPowerModeEnabled { return true }
+        switch info.thermalState {
+        case .serious, .critical: return true
+        default: return false
+        }
+    }
+
     func start() {
         contacts.start(enabled: settings.sources.messages && Self.demoFolder == nil)
         policy = SurfacePolicy(settings: settings.policySettings)
         reader.onChange = { [weak self] change in self?.contextChanged(change) }
         reader.start()
         calendar.lead = settings.calendarLead
-        calendar.onDue = { [weak self] event in Task { await self?.meetingCheck(event) } }
+        calendar.onDue = { [weak self] event in self?.scheduleMeetingCheck(event) }
         startCalendar()
+        if powerObservers.isEmpty {
+            powerObservers = [
+                Notification.Name.NSProcessInfoPowerStateDidChange,
+                ProcessInfo.thermalStateDidChangeNotification,
+            ].map { name in
+                NotificationCenter.default.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                    Task { @MainActor [weak self] in self?.powerStateChanged() }
+                }
+            }
+        }
         statusTask = Task { [weak self] in
             if let self { self.modelDownload = await self.modelDownloader.update(.start) }
             // Settings first, so the engine loads with them.
@@ -157,11 +186,31 @@ final class AppModel {
             }
             while !Task.isCancelled {
                 await self?.refreshStatus()
-                let busy = self?.status.map { $0.isScanning || $0.progress.phase != .idle || !$0.ready } ?? true
-                try? await Task.sleep(for: .seconds(self?.modelDownload.phase != .ready ? 1 : (busy ? 3 : 20)))
+                let delay = self?.statusPollInterval() ?? 20
+                try? await Task.sleep(for: .seconds(delay))
             }
         }
         contextChanged()
+    }
+
+    private func powerStateChanged() {
+        if Self.isAmbientThrottled {
+            dwellTask?.cancel()
+            meetingCheckTask?.cancel()
+        } else if settings.onboarded, settings.ambientMode != .off, !settings.isPaused {
+            contextChanged()
+        }
+    }
+
+    private func statusPollInterval() -> TimeInterval {
+        if modelDownload.phase == .failed { return 20 }
+        if modelDownload.phase != .ready { return 1 }
+        if settings.answerModel, let answer = modelDownload.answerModel,
+           answer.phase == .downloading || answer.phase == .verifying || answer.phase == .waiting {
+            return 2
+        }
+        let busy = status.map { $0.isScanning || $0.progress.phase != .idle || !$0.ready } ?? true
+        return busy ? 3 : 20
     }
 
     func refreshStatus() async {
@@ -171,12 +220,25 @@ final class AppModel {
         // Calendar access granted in System Settings since launch.
         if settings.calendarContext, !calendar.isRunning, Self.demoFolder == nil, CalendarWatcher.access == .granted { startCalendar() }
         let wasReady = modelDownload.phase == .ready
-        modelDownload = await modelDownloader.update(.status)
-        if modelDownload.phase == .waiting { modelDownload = await modelDownloader.update(.start) }
-        // The answer model follows the embedder. If it's still waiting (an install interrupted
-        // by a relaunch, say), ask again; starting is idempotent, and failures wait for Retry.
-        if modelDownload.phase == .ready, settings.answerModel, modelDownload.answerModel?.phase == .waiting {
-            modelDownload = await modelDownloader.update(.start)
+        let primaryPending = modelDownload.phase != .ready && modelDownload.phase != .failed
+        let answerPending = modelDownload.phase == .ready && settings.answerModel
+            && modelDownload.answerModel.map { $0.phase != .ready && $0.phase != .failed } == true
+        if primaryPending || answerPending {
+            modelDownload = await modelDownloader.update(.status)
+            if modelDownload.phase == .waiting { modelDownload = await modelDownloader.update(.start) }
+            // The answer model follows the embedder. If it's still waiting (an install interrupted
+            // by a relaunch, say), ask again; starting is idempotent, and failures wait for Retry.
+            if modelDownload.phase == .ready, settings.answerModel, modelDownload.answerModel?.phase == .waiting {
+                modelDownload = await modelDownloader.update(.start)
+            }
+        }
+        let downloaderNeeded = (modelDownload.phase != .ready && modelDownload.phase != .failed)
+            || (modelDownload.phase == .ready && settings.answerModel
+                && modelDownload.answerModel.map { $0.phase != .ready && $0.phase != .failed } == true)
+        if !downloaderNeeded {
+            // Release the XPC connection once downloads are done (or waiting for an explicit Retry)
+            // so AppearsDownloader.xpc can exit instead of staying resident.
+            modelDownloader.close()
         }
         if modelDownload.phase == .ready {
             if !wasReady {
@@ -217,11 +279,21 @@ final class AppModel {
             signalTask?.cancel()
             pendingAmbient = nil
         }
-        Task { await engine.send(.decisions, settings.answerModel) }
+        Task {
+            await engine.send(.decisions, settings.answerModel)
+            if settings.answerModel, modelDownload.phase == .ready, modelDownload.answerModel?.phase != .ready {
+                modelDownload = await modelDownloader.update(.start)
+                updateGlyph()
+            }
+        }
     }
 
     func retryModelDownload() {
-        Task { modelDownload = await modelDownloader.update(.retry); updateGlyph() }
+        Task {
+            modelDownload = await modelDownloader.update(.retry)
+            updateGlyph()
+            await refreshStatus()
+        }
     }
 
     private func updateGlyph() {
@@ -291,9 +363,12 @@ final class AppModel {
 
     private func scheduleAmbient(for snapshot: ContextSnapshot) {
         dwellTask?.cancel()
-        guard settings.ambientMode != .off else { return }
-        guard let delay = ambientLookups.delay(fingerprint: snapshot.fingerprint(salt: settings.salt),
-                                              topic: snapshot.topicFingerprint(salt: settings.salt), requiredDwell: settings.dwell) else { return }
+        guard settings.ambientMode != .off, !Self.isAmbientThrottled else { return }
+        guard let dwellDelay = ambientLookups.delay(fingerprint: snapshot.fingerprint(salt: settings.salt),
+                                                    topic: snapshot.topicFingerprint(salt: settings.salt), requiredDwell: settings.dwell) else { return }
+        // Pause ambient lookups during the 60s signal cooldown so the embedder and answer
+        // model don't burn GPU/CPU for results that cannot surface yet.
+        let delay = max(dwellDelay, policy.signalDelay())
         dwellTask = Task { [weak self] in
             try? await Task.sleep(for: .seconds(delay))
             guard !Task.isCancelled else { return }
@@ -301,11 +376,21 @@ final class AppModel {
         }
     }
 
-    /// Search promptly, even during the signal cooldown.
+    /// Look up the current window once dwell and signal cooldown have both elapsed.
     private func ambientCheck() async {
-        guard modelDownload.phase == .ready, settings.ambientMode != .off, !settings.isPaused, accessibilityTrusted,
+        guard modelDownload.phase == .ready, settings.ambientMode != .off, !settings.isPaused,
+              !Self.isAmbientThrottled, accessibilityTrusted,
               waiting?.meeting == nil, pendingAmbient?.meeting == nil,
               let captured = reader.capture(includeBrowserURL: true) else { return }
+        let cooldownDelay = policy.signalDelay()
+        if cooldownDelay > 0 {
+            dwellTask = Task { [weak self] in
+                try? await Task.sleep(for: .seconds(cooldownDelay))
+                guard !Task.isCancelled else { return }
+                await self?.ambientCheck()
+            }
+            return
+        }
         if let reason = Exclusions.reason(for: captured, excludedApps: Set(settings.excludedApps), allowUnknownPrivacy: settings.ambientInSafari) {
             skippedReason = reason
             return
@@ -313,7 +398,11 @@ final class AppModel {
         // Short composed questions and pictures can both be useful without 80 characters.
         guard captured.snapshot.hasAmbientText || captured.snapshot.showsPicture else { return }
         let fingerprint = captured.snapshot.fingerprint(salt: settings.salt)
-        guard let response = try? await engine.related(RecallRequest(context: retrievalContext(captured.snapshot), trigger: .ambient, limit: Self.contextResultLimit)) else { return }
+        ambientLookupRevision += 1
+        let token = SearchToken(session: ambientSession, revision: ambientLookupRevision)
+        guard let response = try? await engine.related(
+            RecallRequest(context: retrievalContext(captured.snapshot), trigger: .ambient, limit: Self.contextResultLimit, token: token)
+        ) else { return }
         // The context may have moved on while the engine worked.
         guard !Task.isCancelled, !settings.isPaused, settings.ambientMode != .off,
               let current = reader.capture(includeBrowserURL: true),
@@ -387,14 +476,37 @@ final class AppModel {
     // MARK: - Meetings
 
     /// A meeting is coming up: look for what you already have about it, quietly. The same
-    /// policy as a window (the threshold, signal gap and item deduplication), minus the dwell: the
-    /// lead time is the moment. Its suggestion waits behind the glyph until shortly after the
-    /// meeting starts, whatever window you're in.
+    /// policy as a window (the threshold, signal gap, power/thermal gating and item
+    /// deduplication), minus the dwell: the lead time is the moment. Its suggestion waits
+    /// behind the glyph until shortly after the meeting starts, whatever window you're in.
+    private func scheduleMeetingCheck(_ event: CalendarEvent) {
+        meetingCheckTask?.cancel()
+        meetingCheckTask = Task { [weak self] in
+            await self?.meetingCheck(event)
+        }
+    }
+
     private func meetingCheck(_ event: CalendarEvent) async {
         guard modelDownload.phase == .ready, settings.calendarContext, settings.ambientMode != .off, !settings.isPaused,
-              settings.onboarded || CalendarWatcher.isInjecting else { return }
+              settings.onboarded || CalendarWatcher.isInjecting,
+              CalendarWatcher.isInjecting || !Self.isAmbientThrottled else { return }
+        while true {
+            let cooldownDelay = policy.signalDelay()
+            guard cooldownDelay > 0 else { break }
+            do { try await Task.sleep(for: .seconds(cooldownDelay)) }
+            catch { return }
+            guard !Task.isCancelled, modelDownload.phase == .ready, settings.calendarContext,
+                  settings.ambientMode != .off, !settings.isPaused,
+                  CalendarWatcher.isInjecting || !Self.isAmbientThrottled,
+                  event.start > Date() else { return }
+        }
         let snapshot = event.snapshot()
-        guard let response = try? await engine.related(RecallRequest(context: retrievalContext(snapshot), trigger: .ambient, limit: Self.contextResultLimit)) else { return }
+        meetingLookupRevision += 1
+        let token = SearchToken(session: meetingSession, revision: meetingLookupRevision)
+        guard let response = try? await engine.related(
+            RecallRequest(context: retrievalContext(snapshot), trigger: .ambient, limit: Self.contextResultLimit, token: token)
+        ) else { return }
+        guard !Task.isCancelled else { return }
         policy.settings = settings.policySettings
         let signal = policy.signalable(response.suggestions)
         Self.log.info("Looked ahead to a meeting: top confidence \(response.confidence, format: .fixed(precision: 2), privacy: .public), \(signal.count, privacy: .public) could signal")
@@ -426,6 +538,10 @@ final class AppModel {
     func setCalendarContext(_ on: Bool) {
         settings.calendarContext = on
         startCalendar()
+        if !on {
+            meetingCheckTask?.cancel()
+            meetingCheckTask = nil
+        }
         if !on, pendingAmbient?.meeting != nil {
             signalTask?.cancel()
             pendingAmbient = nil
@@ -523,7 +639,11 @@ final class AppModel {
         guard !Task.isCancelled, pullRevision == revision else { return }
         let fingerprint = captured.snapshot.fingerprint(salt: settings.salt)
         do {
-            let response = try await engine.related(RecallRequest(context: retrievalContext(captured.snapshot), trigger: .pull, limit: Self.contextResultLimit))
+            pullLookupRevision += 1
+            let token = SearchToken(session: pullSession, revision: pullLookupRevision)
+            let response = try await engine.related(
+                RecallRequest(context: retrievalContext(captured.snapshot), trigger: .pull, limit: Self.contextResultLimit, token: token)
+            )
             guard !Task.isCancelled, pullRevision == revision else { return }
             let topic = captured.snapshot.topicFingerprint(salt: settings.salt)
             let eligible = response.suggestions.filter { !policy.isDismissed(itemID: $0.item.id, topic: topic) }
@@ -696,7 +816,11 @@ final class AppModel {
         selectedIndex = 0
         shown = Shown(mode: .pull, appName: "Mail", windowTitle: "Scripted", fingerprint: "", suggestions: [])
         onShow?(true)
-        let response = try? await engine.related(RecallRequest(context: context, trigger: .pull, limit: Self.contextResultLimit))
+        pullLookupRevision += 1
+        let token = SearchToken(session: pullSession, revision: pullLookupRevision)
+        let response = try? await engine.related(
+            RecallRequest(context: context, trigger: .pull, limit: Self.contextResultLimit, token: token)
+        )
         guard !Task.isCancelled, pullRevision == revision else { return }
         let suggestions = response?.suggestions ?? []
         shown = Shown(mode: .pull, appName: "Mail", windowTitle: "Scripted", fingerprint: context.fingerprint(salt: settings.salt),
@@ -709,6 +833,7 @@ final class AppModel {
     func pause(for interval: TimeInterval?) {
         settings.pausedUntil = interval.map { Date().addingTimeInterval($0) }
         dwellTask?.cancel()
+        meetingCheckTask?.cancel()
         signalTask?.cancel()
         pendingAmbient = nil
         waiting = nil
@@ -725,6 +850,7 @@ final class AppModel {
     func setAmbientMode(_ mode: AmbientMode) {
         settings.ambientMode = mode
         dwellTask?.cancel()
+        meetingCheckTask?.cancel()
         signalTask?.cancel()
         pendingAmbient = nil
         waiting = nil

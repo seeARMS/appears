@@ -15,7 +15,7 @@ public enum AmbientMode: String, Sendable, Codable, CaseIterable {
 public struct SurfacePolicy: Sendable {
     public struct Settings: Sendable, Codable, Equatable {
         /// Seconds in one context before Appears looks.
-        public var dwell: TimeInterval = 1
+        public var dwell: TimeInterval = 3
         /// 0 (strict) to 1 (broad). The default maps to a threshold of 0.8.
         public var sensitivity: Double = 5.0 / 7.0
         /// The minimum interval between menu bar signals. There is no hourly budget.

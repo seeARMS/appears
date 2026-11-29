@@ -184,9 +184,10 @@ public actor Indexer {
         if showsScanProgress, progress.phase == .scanning { report { $0.scanned = items.count } }
         var known = snapshot
         var found = 0
-        for batch in items.chunked(100) {
+        for batch in items.chunked(500) {
             try Task.checkCancellation()
             guard revision == settingsRevision else { fullScanPending = true; return found }
+            var dirty: [(item: Item, signature: String)] = []
             for item in batch {
                 let previous = known.removeValue(forKey: item.path)
                 let signature = FileScanner.signature(item)
@@ -198,10 +199,11 @@ public actor Indexer {
                 comparable.created = Date(timeIntervalSince1970: item.created.timeIntervalSince1970)
                 comparable.modified = Date(timeIntervalSince1970: item.modified.timeIntervalSince1970)
                 if previous?.item != comparable || previous?.signature != signature {
-                    try store.record(item, signature: signature)
+                    dirty.append((item, signature))
                 }
                 found += 1
             }
+            if !dirty.isEmpty { try store.recordBatch(dirty) }
             await Task.yield()
         }
         guard revision == settingsRevision else { fullScanPending = true; return found }
@@ -229,25 +231,60 @@ public actor Indexer {
     }
 
     /// Reads Apple Notes, if they're on and readable. Returns how many notes it found.
+    /// Compares metadata first so unchanged notes aren't decompressed or rewritten every 10 minutes.
     @discardableResult
     public func scanNotes() throws -> Int {
         guard settings.notes, settings.homeOverride == nil, NotesReader.isReadable else { return 0 }
-        let notes = try NotesReader.read()
-        var known = try store.paths(source: .notes)
-        noteCache = [:]
-        for note in notes {
-            let path = "notes:\(note.identifier)"
-            noteCache[path] = note
-            known.removeValue(forKey: path)
-            let item = Item(
-                source: .notes, path: path, kind: .note, title: note.title, size: Int64(note.text.utf8.count),
-                created: note.created, modified: note.modified, lastUsed: nil
-            )
-            try store.record(item, signature: FileScanner.signature(item))
+        let metadata = try NotesReader.readMetadata()
+        var known = try store.noteRecords()
+        var changedIDs = Set<String>()
+        for meta in metadata {
+            let path = "notes:\(meta.identifier)"
+            let existing = known.removeValue(forKey: path)
+            let modifiedChanged = existing.map { Int($0.modified.timeIntervalSince1970) != Int(meta.modified.timeIntervalSince1970) } ?? true
+            if existing == nil || existing?.title != meta.title || modifiedChanged {
+                changedIDs.insert(meta.identifier)
+            }
         }
-        vectors.remove(ids: try store.remove(itemIDs: Array(known.values)))
+        noteCache = [:]
+        if !changedIDs.isEmpty {
+            let changed = try NotesReader.read(identifiers: changedIDs)
+            var dirty: [(item: Item, signature: String)] = []
+            dirty.reserveCapacity(changed.count)
+            for note in changed {
+                let path = "notes:\(note.identifier)"
+                noteCache[path] = note
+                let item = Item(
+                    source: .notes, path: path, kind: .note, title: note.title, size: Int64(note.text.utf8.count),
+                    created: note.created, modified: note.modified, lastUsed: nil
+                )
+                dirty.append((item, FileScanner.signature(item)))
+            }
+            try store.recordBatch(dirty)
+        }
+        if !known.isEmpty {
+            vectors.remove(ids: try store.remove(itemIDs: known.values.map(\.id)))
+        }
         try store.didCheck(.notes)
-        return notes.count
+        return metadata.count
+    }
+
+    /// Merges overlapping or adjacent time windows so neighbour lookups never query the same
+    /// conversation stretch repeatedly.
+    static func mergeIntervals(_ dates: [Date], radius: TimeInterval = 1_800) -> [(start: Date, end: Date)] {
+        guard !dates.isEmpty else { return [] }
+        let sorted = dates.sorted()
+        var merged: [(start: Date, end: Date)] = []
+        for date in sorted {
+            let start = date.addingTimeInterval(-radius)
+            let end = date.addingTimeInterval(radius)
+            if let last = merged.last, start <= last.end {
+                merged[merged.count - 1].end = max(last.end, end)
+            } else {
+                merged.append((start, end))
+            }
+        }
+        return merged
     }
 
     /// A full pass reconciles deletions, unsends and photos downloaded since the last pass.
@@ -268,43 +305,72 @@ public actor Indexer {
         let reconcile = full || messageCursor == nil
         var known = reconcile ? try store.sourceRecords(.messages) : [:]
         let hadIndex = !known.isEmpty
-        messageHandles = try messagesReader.database.handles()
-        let chats = Dictionary(uniqueKeysWithValues: try messagesReader.database.chats().map { ($0.rowID, $0) })
+        let (handles, chatList) = try messagesReader.database.readSession { session in
+            (try session.handles(), try session.chats())
+        }
+        messageHandles = handles
+        let chats = Dictionary(uniqueKeysWithValues: chatList.map { ($0.rowID, $0) })
         var cursor: Int64 = reconcile ? 0 : messageCursor ?? 0
         var found = 0
         var changedAnchors: [Message] = []
         var changedChats: [Int64: [Date]] = [:]
 
-        func record(_ message: Message) throws {
-            var previous = reconcile ? [:] : try store.messageRecords(rowID: message.rowID)
-            for entry in messagesReader.entries(for: message, chat: chats[message.chatID], settings: settings) {
-                let old = reconcile ? known.removeValue(forKey: entry.item.path) : previous.removeValue(forKey: entry.item.path)
-                if old?.signature != entry.signature {
-                    try store.record(entry.item, signature: entry.signature)
-                    if old != nil || hadIndex { changedAnchors.append(message) }
+        func process(_ messages: [Message]) throws {
+            var dirty: [(item: Item, signature: String)] = []
+            var toRemove: [Int64] = []
+            for message in messages {
+                var previous = reconcile ? [:] : try store.messageRecords(rowID: message.rowID)
+                var messageChanged = false
+                for entry in messagesReader.entries(for: message, chat: chats[message.chatID], settings: settings) {
+                    let old = reconcile ? known.removeValue(forKey: entry.item.path) : previous.removeValue(forKey: entry.item.path)
+                    if old?.signature != entry.signature {
+                        dirty.append((entry.item, entry.signature))
+                        if !reconcile || old != nil || hadIndex { messageChanged = true }
+                    }
+                    found += 1
                 }
-                found += 1
+                if !reconcile, !previous.isEmpty {
+                    toRemove += previous.values.map(\.id)
+                    messageChanged = true
+                }
+                if messageChanged {
+                    changedAnchors.append(message)
+                }
             }
-            if !reconcile {
-                vectors.remove(ids: try store.remove(itemIDs: previous.values.map(\.id)))
-                changedAnchors.append(message)
-            }
+            if !dirty.isEmpty { try store.recordBatch(dirty) }
+            if !toRemove.isEmpty { vectors.remove(ids: try store.remove(itemIDs: toRemove)) }
         }
 
-        while true {
+        // Read in bounded sessions (5 × 500 rows per open connection) to reuse chat.db's schema
+        // without holding a read transaction open across a multi-minute full scan.
+        var doneReading = false
+        while !doneReading {
             try Task.checkCancellation()
             guard revision == settingsRevision, settings.messages else { return found }
-            let batch = try messagesReader.database.messages(after: cursor, limit: 500)
-            guard !batch.isEmpty else { break }
-            for message in batch { try record(message) }
-            cursor = batch.map(\.rowID).max() ?? cursor
-            if showsScanProgress, progress.phase == .scanning { report { $0.scanned = found } }
-            await Task.yield()
+            let chunks: [[Message]] = try messagesReader.database.readSession { session in
+                var collected: [[Message]] = []
+                for _ in 0..<5 {
+                    let batch = try session.messages(after: cursor, limit: 500)
+                    guard !batch.isEmpty else { doneReading = true; break }
+                    collected.append(batch)
+                    cursor = batch.map(\.rowID).max() ?? cursor
+                    if batch.count < 500 { doneReading = true; break }
+                }
+                return collected
+            }
+            for batch in chunks {
+                try Task.checkCancellation()
+                guard revision == settingsRevision, settings.messages else { return found }
+                try process(batch)
+                if showsScanProgress, progress.phase == .scanning { report { $0.scanned = found } }
+                await Task.yield()
+            }
         }
         if !reconcile, let checked = messagesCheckedAt {
-            for message in try messagesReader.database.messages(editedAfter: checked.addingTimeInterval(-1)) {
-                try record(message)
-                changedAnchors.append(message)
+            let edited = try messagesReader.database.messages(editedAfter: checked.addingTimeInterval(-1))
+            if !edited.isEmpty {
+                try process(edited)
+                changedAnchors.append(contentsOf: edited)
             }
         }
         guard revision == settingsRevision, settings.messages else { return found }
@@ -315,18 +381,23 @@ public actor Indexer {
                     if let reference = item.message { changedChats[reference.chatID, default: []].append(item.created) }
                 }
             }
-            vectors.remove(ids: try store.remove(itemIDs: known.values.map(\.id)))
+            if !known.isEmpty {
+                vectors.remove(ids: try store.remove(itemIDs: Array(known.values.map(\.id))))
+            }
         }
         for message in Dictionary(grouping: changedAnchors, by: \.rowID).values.compactMap(\.first) {
             changedChats[message.chatID, default: []].append(message.date)
         }
-        for (chatID, dates) in changedChats {
-            for date in Set(dates) {
-                let neighbours = try messagesReader.database.messages(inChat: chatID, from: date.addingTimeInterval(-1_800), to: date.addingTimeInterval(1_800))
-                try store.markMessagesPending(rowIDs: neighbours.map(\.rowID))
-            }
-        }
         if !changedChats.isEmpty {
+            let pendingRowIDs: Set<Int64> = try messagesReader.database.readSession { session in
+                var ids = Set<Int64>()
+                for (chatID, dates) in changedChats {
+                    let intervals = Self.mergeIntervals(dates, radius: 1_800)
+                    ids.formUnion(try session.messageRowIDs(inChat: chatID, intervals: intervals))
+                }
+                return ids
+            }
+            try store.markMessagesPending(rowIDs: Array(pendingRowIDs))
             // Neighbour edits change photo context without changing the attachment signature.
             messagesRevision += 1
             if photoPreparation?.item.source == .messages { photoPreparation?.task.cancel() }
@@ -343,10 +414,12 @@ public actor Indexer {
         if fileScan != nil {
             pendingDirectories.formUnion(paths.map { ($0 as NSString).deletingLastPathComponent }.filter(scanner.shouldWatchFolder))
         }
+        var dataFolderCache: [String: Bool] = [:]
+        var dirty: [(item: Item, signature: String)] = []
         var removed: [Int64] = []
         for path in Set(paths) {
             let item: Item?
-            do { item = try scanner.readItem(at: URL(filePath: path)) }
+            do { item = try scanner.readItem(at: URL(filePath: path), dataFolderCache: &dataFolderCache) }
             catch {
                 let issue = (error as? FileScanIssue) ?? FileScanIssue(path: path, error: error)
                 fileScanIssues.removeAll { $0.path == issue.path }
@@ -354,12 +427,13 @@ public actor Indexer {
                 continue
             }
             fileScanIssues.removeAll { $0.path == path }
-            if let item { try store.record(item, signature: FileScanner.signature(item)) }
+            if let item { dirty.append((item, FileScanner.signature(item))) }
             else if let existing = try store.item(path: path) {
                 removed.append(existing.id)
             }
         }
-        vectors.remove(ids: try store.remove(itemIDs: removed))
+        if !dirty.isEmpty { try store.recordBatch(dirty) }
+        if !removed.isEmpty { vectors.remove(ids: try store.remove(itemIDs: removed)) }
     }
 
     // MARK: - Indexing
@@ -371,12 +445,17 @@ public actor Indexer {
         do {
             let done = try await indexWaiting()
             await discardPhotoPreparation()
-            if let gemma = embedder as? any UnloadsVision { await gemma.unloadVision() }
+            noteCache.removeAll(keepingCapacity: false)
+            if let gemma = embedder as? any UnloadsVision {
+                await gemma.unloadVision()
+                await gemma.releaseIdleMemory()
+            }
             return done
         } catch {
             // Drain even a decoder/OCR operation which takes time to observe cancellation.
             // A subsequent run must never accumulate another detached preparation task.
             await discardPhotoPreparation()
+            noteCache.removeAll(keepingCapacity: false)
             throw error
         }
     }
@@ -395,6 +474,9 @@ public actor Indexer {
                 report { $0.phase = .paused; $0.pausedReason = reason }
                 try await Task.sleep(for: .seconds(30))
                 continue
+            }
+            if politeness, let pace = Self.pacingDelay() {
+                try await Task.sleep(for: pace)
             }
             let batch = try store.pending(limit: 16)
             if batch.isEmpty { break }
@@ -457,8 +539,13 @@ public actor Indexer {
         if item.source == .messages {
             extraction = await messagesReader.extraction(for: item, handles: messageHandles)
         } else if item.source == .notes {
-            if noteCache[item.path] == nil { try scanNotes() }
-            extraction = noteCache[item.path].map { Extractor.extract(noteText: $0.text, title: $0.title) }
+            if noteCache[item.path] == nil {
+                let id = item.path.hasPrefix("notes:") ? String(item.path.dropFirst(6)) : item.path
+                if let note = try NotesReader.read(identifiers: [id]).first {
+                    noteCache[item.path] = note
+                }
+            }
+            extraction = noteCache.removeValue(forKey: item.path).map { Extractor.extract(noteText: $0.text, title: $0.title) }
         } else {
             extraction = await Extractor.extract(item)
         }
@@ -643,9 +730,17 @@ public actor Indexer {
         messageSeconds.embed += Date().timeIntervalSince(embedStarted)
         guard revision == settingsRevision else { return }
         let writeStarted = Date()
-        for (entry, vector) in zip(prepared, embedded) {
-            guard try store.item(path: entry.item.path)?.id == entry.item.id else { continue }
-            try commit(entry.item, units: [(Unit(kind: .text, locator: .whole, text: entry.text), vector)])
+        let batchEntries = zip(prepared, embedded).map { entry, vector in
+            (itemID: entry.item.id, path: entry.item.path, title: entry.item.title,
+             units: [(unit: Unit(kind: .text, locator: .whole, text: entry.text), vector: vector)],
+             signature: nil as String?)
+        }
+        let committed = try store.replaceUnitsBatch(batchEntries)
+        for result in committed {
+            vectors.remove(ids: result.removed)
+            for (unit, vector) in zip(result.added, result.vectors) {
+                vectors.upsert(id: unit.id, kind: unit.kind, vector: vector)
+            }
         }
         messageSeconds.write += Date().timeIntervalSince(writeStarted)
     }
@@ -668,6 +763,12 @@ public actor Indexer {
         if info.thermalState == .serious || info.thermalState == .critical { return "The Mac is hot" }
         return nil
     }
+
+    /// Gentle inter-batch yield when warming up so indexing stays smooth instead of
+    /// sawtoothing into `.serious` thermal throttling.
+    static func pacingDelay() -> Duration? {
+        ProcessInfo.processInfo.thermalState == .fair ? .milliseconds(100) : nil
+    }
 }
 
 /// Detect edits/deletions of the local photo even before a watcher has reconciled it.
@@ -686,9 +787,14 @@ private struct PhotoFileVersion: Sendable, Equatable {
     }
 }
 
-/// Embedders that can free their image model between indexing runs.
+/// Embedders that can free their image model and cached GPU buffers between indexing runs.
 public protocol UnloadsVision: Sendable {
     func unloadVision() async
+    func releaseIdleMemory() async
+}
+
+public extension UnloadsVision {
+    func releaseIdleMemory() async {}
 }
 
 struct TimeoutError: LocalizedError {

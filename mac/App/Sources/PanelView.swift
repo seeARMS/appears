@@ -67,10 +67,22 @@ struct PanelView: View {
         .frame(height: 40)
     }
 
+    private static let appIconCache: NSCache<NSString, NSImage> = {
+        let cache = NSCache<NSString, NSImage>()
+        cache.countLimit = 64
+        return cache
+    }()
+
     /// The front app's icon, which says which app this is about without spelling it out.
+    @MainActor
     static func appIcon(_ bundleID: String) -> NSImage? {
-        guard !bundleID.isEmpty, let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID) else { return nil }
-        return NSWorkspace.shared.icon(forFile: url.path)
+        guard !bundleID.isEmpty else { return nil }
+        let key = bundleID as NSString
+        if let cached = appIconCache.object(forKey: key) { return cached }
+        guard let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID) else { return nil }
+        let icon = NSWorkspace.shared.icon(forFile: url.path)
+        appIconCache.setObject(icon, forKey: key)
+        return icon
     }
 
     private var headline: String {
@@ -275,7 +287,7 @@ struct ResultRow: View {
         self.model = model
         self.close = close
         evidence = SuggestionEvidence(suggestion, terms: model.shown?.evidenceTerms ?? [])
-        _thumbnail = State(initialValue: Thumbnails.cache[suggestion.item.id])
+        _thumbnail = State(initialValue: Thumbnails.cached(for: suggestion))
     }
 
     var body: some View {
@@ -473,17 +485,45 @@ extension MatchedLine {
 enum Thumbnails {
     /// Pre-rendered thumbnails (the snapshot tool fills it, since ImageRenderer can't wait).
     nonisolated(unsafe) static var cache: [Int64: NSImage] = [:]
+    nonisolated(unsafe) private static let generated: NSCache<NSString, NSImage> = {
+        let cache = NSCache<NSString, NSImage>()
+        cache.countLimit = 128
+        return cache
+    }()
+
+    private static func key(for suggestion: Suggestion) -> NSString {
+        "\(suggestion.item.id):\(Int(suggestion.item.modified.timeIntervalSince1970)):\(suggestion.unit.locator.page ?? 0)" as NSString
+    }
+
+    static func cached(for suggestion: Suggestion) -> NSImage? {
+        cache[suggestion.item.id] ?? generated.object(forKey: key(for: suggestion))
+    }
 
     static func image(for suggestion: Suggestion) async -> NSImage? {
-        if let cached = cache[suggestion.item.id] { return cached }
+        if let existing = cached(for: suggestion) { return existing }
         guard let url = suggestion.item.fileURL, !suggestion.item.metadataOnly else { return nil }
-        if suggestion.item.kind == .pdf, let page = suggestion.unit.locator.page,
-           let document = PDFDocument(url: url), let pdfPage = document.page(at: page - 1) {
-            return pdfPage.thumbnail(of: NSSize(width: 80, height: 80), for: .mediaBox)
+        let cacheKey = key(for: suggestion)
+        if suggestion.item.kind == .pdf, let page = suggestion.unit.locator.page {
+            // PDF parsing and page rasterization are expensive; keep them off the main actor.
+            let rendered: CGImage? = await Task.detached(priority: .utility) {
+                guard let document = PDFDocument(url: url),
+                      let pdfPage = document.page(at: page - 1) else { return nil }
+                let thumb = pdfPage.thumbnail(of: NSSize(width: 80, height: 80), for: .mediaBox)
+                return thumb.cgImage(forProposedRect: nil, context: nil, hints: nil)
+            }.value
+            if let rendered {
+                let image = NSImage(cgImage: rendered, size: NSSize(width: 80, height: 80))
+                generated.setObject(image, forKey: cacheKey)
+                return image
+            }
         }
         let request = QLThumbnailGenerator.Request(
             fileAt: url, size: CGSize(width: 40, height: 40), scale: 2, representationTypes: .thumbnail
         )
-        return try? await QLThumbnailGenerator.shared.generateBestRepresentation(for: request).nsImage
+        guard let image = try? await QLThumbnailGenerator.shared.generateBestRepresentation(for: request).nsImage else {
+            return nil
+        }
+        generated.setObject(image, forKey: cacheKey)
+        return image
     }
 }

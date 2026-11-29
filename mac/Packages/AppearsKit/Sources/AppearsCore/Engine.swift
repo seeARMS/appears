@@ -63,7 +63,7 @@ public struct FeedbackEvent: Sendable, Codable {
 
 /// The methods the app calls on the engine. Payloads and replies are JSON.
 public enum EngineMethod: String, Sendable {
-    case status, related, search, cancelSearch, settings, feedback, log, stats, touch, rescan, deleteIndex, deleteJournal
+    case status, related, cancelRelated, search, cancelSearch, settings, feedback, log, stats, touch, rescan, deleteIndex, deleteJournal
     /// Payload: a JSON Bool, whether to use the decision model when it's installed.
     case decisions
 }
@@ -83,28 +83,33 @@ public final class Engine: Sendable {
     public let indexer: Indexer
     public let journal: Journal
     private let baseRecall: Recall
+    /// Shared GPU scheduler so `GemmaEmbedder` and `LightningDecider` never run concurrently.
+    private let gpuScheduler: EmbeddingScheduler
     /// The decision model once it's installed, and whether it's switched on.
     private let decisions = Mutex<(decider: (any Decider)?, enabled: Bool)>((nil, true))
     private let state = EngineState()
     private let searches = SearchCoordinator()
+    private let relatedLookups = SearchCoordinator()
     private let sources: Mutex<(settings: SourceSettings, revision: UInt64)>
 
     public init(folder: URL, embedder: any Embedder, settings: SourceSettings,
                 fileWalk: (@Sendable (FileScanner) throws -> [Item])? = nil, messagesURL: URL? = nil,
                 decider: (any Decider)? = nil) throws {
-        let embedder = ScheduledEmbedder(embedder)
+        let scheduledEmbedder = ScheduledEmbedder(embedder)
+        gpuScheduler = scheduledEmbedder.scheduler
         sources = Mutex((settings, 0))
         store = try IndexStore(url: folder.appending(path: "index.sqlite"))
         journal = try Journal(url: folder.appending(path: "journal.sqlite"))
-        vectors = VectorIndex(dimension: embedder.dimension)
-        self.embedder = embedder
-        indexer = Indexer(store: store, vectors: vectors, embedder: embedder, settings: settings, fileWalk: fileWalk)
-        baseRecall = Recall(store: store, vectors: vectors, embedder: embedder, messages: messagesURL.map(MessagesReader.init(url:)))
-        decisions.withLock { $0.decider = decider }
+        vectors = VectorIndex(dimension: scheduledEmbedder.dimension)
+        self.embedder = scheduledEmbedder
+        indexer = Indexer(store: store, vectors: vectors, embedder: scheduledEmbedder, settings: settings, fileWalk: fileWalk)
+        baseRecall = Recall(store: store, vectors: vectors, embedder: scheduledEmbedder, messages: messagesURL.map(MessagesReader.init(url:)))
+        let wrappedDecider = decider.map { ScheduledDecider($0, scheduler: scheduledEmbedder.scheduler) }
+        decisions.withLock { $0.decider = wrappedDecider }
         // A new model can't share vectors with the old one: start over.
-        if try store.meta("model_id") != embedder.modelID {
+        if try store.meta("model_id") != scheduledEmbedder.modelID {
             try store.removeAll()
-            try store.setMeta("model_id", embedder.modelID)
+            try store.setMeta("model_id", scheduledEmbedder.modelID)
         }
         if !settings.messages { try store.remove(itemIDs: store.itemIDs(source: .messages)) }
         try store.loadVectors(into: vectors)
@@ -118,7 +123,10 @@ public final class Engine: Sendable {
     }
 
     /// The decision model's files became available (after its download, for example).
-    public func setDecider(_ decider: (any Decider)?) { decisions.withLock { $0.decider = decider } }
+    public func setDecider(_ decider: (any Decider)?) {
+        let wrapped = decider.map { ScheduledDecider($0, scheduler: gpuScheduler) }
+        decisions.withLock { $0.decider = wrapped }
+    }
     public var hasDecider: Bool { decisions.withLock { $0.decider != nil } }
 
     // MARK: - Running
@@ -132,19 +140,33 @@ public final class Engine: Sendable {
         Task { await state.setReady(true) }
         Task.detached(priority: .medium) { [self] in
             await self.startWatching()
-            await self.refresh()
+            let initialScan = await self.requestRefresh()
+            await initialScan.value
+            // Kick off initial indexing without blocking the periodic loop, so incremental
+            // Messages and Notes scans keep running even during a long first-time file index.
+            Task.detached(priority: .medium) { [self] in await self.indexPending() }
             var tick = 0
             while true {
                 try? await Task.sleep(for: .seconds(60))
                 tick += 1
                 // The watchdog: anything waiting and nothing running means a run ended early.
-                if (try? self.store.counts().waiting) ?? 0 > 0 { await self.indexPending() }
+                if (try? self.store.counts().waiting) ?? 0 > 0 {
+                    Task.detached(priority: .medium) { [self] in await self.indexPending() }
+                }
                 // New messages each minute; a full pass also catches deletions and local photos.
-                if await self.scanSource(.messages, { try await self.indexer.scanMessages(full: tick % 10 == 0) }) > 0 { await self.indexPending() }
+                if await self.scanSource(.messages, { try await self.indexer.scanMessages(full: tick % 10 == 0) }) > 0 {
+                    Task.detached(priority: .medium) { [self] in await self.indexPending() }
+                }
                 // Notes have no file events we can watch from the sandbox: look every 10 minutes.
-                if tick % 10 == 0, await self.scanSource(.notes, { try await self.indexer.scanNotes() }) > 0 { await self.indexPending() }
+                if tick % 10 == 0, await self.scanSource(.notes, { try await self.indexer.scanNotes() }) > 0 {
+                    Task.detached(priority: .medium) { [self] in await self.indexPending() }
+                }
                 // A full rescan every 6 hours catches anything FSEvents missed.
-                if tick % 360 == 0 { await self.refresh() }
+                if tick % 360 == 0 {
+                    let scan = await self.requestRefresh()
+                    await scan.value
+                    Task.detached(priority: .medium) { [self] in await self.indexPending() }
+                }
             }
         }
     }
@@ -183,7 +205,6 @@ public final class Engine: Sendable {
     /// Indexes what's waiting, unless a run is already going.
     public func indexPending() async {
         guard await state.beginIndexing() else { return }
-        defer { Task { await state.endIndexing() } }
         do {
             // File events arrive on a utility queue. Pin the indexing work itself so a
             // file event winning the startup race can't lower the whole run's GPU priority.
@@ -195,6 +216,7 @@ public final class Engine: Sendable {
             indexLog.error("Indexing run stopped: \(error.localizedDescription, privacy: .private)")
             await state.setError("Indexing stopped: \(error.localizedDescription)")
         }
+        await state.endIndexing()
     }
 
     private func startWatching() async {
@@ -230,6 +252,13 @@ public final class Engine: Sendable {
 
     // MARK: - Calls
 
+    /// One `opendir` + `closedir` accurately tests TCC folder access without listing thousands of files.
+    private static func isDirectoryReadable(_ path: String) -> Bool {
+        guard let dir = opendir(path) else { return false }
+        closedir(dir)
+        return true
+    }
+
     public func status() async -> EngineStatus {
         var status = EngineStatus()
         status.ready = await state.ready
@@ -237,14 +266,18 @@ public final class Engine: Sendable {
         status.progress = await indexer.progress
         status.fileScanIssues = await indexer.fileScanIssues
         (status.isScanning, status.lastScanCompletedAt) = await state.scanStatus
-        status.notesReadable = NotesReader.isReadable
         let sources = self.sources.withLock { $0.settings }
-        status.messagesReadable = sources.messages && sources.homeOverride == nil && MessagesReader().isReadable
-        let home = FileScanner.realHome
-        status.protectedFoldersReadable = (try? FileManager.default.contentsOfDirectory(atPath: home + "/Documents")) != nil
-        status.unreadableFolders = sources.includes.filter {
-            (try? FileManager.default.contentsOfDirectory(atPath: $0)) == nil
+        let access = await state.accessProbe(sources: sources) {
+            let notes = NotesReader.isReadable
+            let messages = sources.messages && sources.homeOverride == nil && MessagesReader().isReadable
+            let protected = Self.isDirectoryReadable(FileScanner.realHome + "/Documents")
+            let unreadable = sources.includes.filter { !Self.isDirectoryReadable($0) }
+            return (notes, messages, protected, unreadable)
         }
+        status.notesReadable = access.notes
+        status.messagesReadable = access.messages
+        status.protectedFoldersReadable = access.protected
+        status.unreadableFolders = access.unreadable
         status.modelID = embedder.modelID
         status.error = await state.error
         status.sources = (try? store.sourceStatuses()) ?? []
@@ -261,11 +294,25 @@ public final class Engine: Sendable {
             return try encoder.encode(await status())
         case .related:
             let request = try decoder.decode(RecallRequest.self, from: payload)
-            let revision = sources.withLock { $0.revision }
-            if let path = request.context.documentPath { try? store.touch(path: path) }
-            let response = try await recall.run(request)
-            guard sources.withLock({ $0.revision }) == revision else { throw CancellationError() }
+            let operation: @Sendable () async throws -> RecallResponse = { [self] in
+                let revision = sources.withLock { $0.revision }
+                if let path = request.context.documentPath { try? store.touch(path: path) }
+                let response = try await recall.run(request)
+                guard sources.withLock({ $0.revision }) == revision else { throw CancellationError() }
+                return response
+            }
+            let response: RecallResponse
+            if let token = request.token {
+                response = try await relatedLookups.run(
+                    token, priority: request.trigger == .pull ? .userInitiated : .utility, operation: operation
+                )
+            } else {
+                response = try await operation()
+            }
             return try encoder.encode(response)
+        case .cancelRelated:
+            await relatedLookups.cancel(try decoder.decode(SearchToken.self, from: payload))
+            return Data("{}".utf8)
         case .search:
             let request = try decoder.decode(SearchRequest.self, from: payload)
             let trace = SearchTrace()
@@ -273,7 +320,8 @@ public final class Engine: Sendable {
                 let operation: @Sendable () async throws -> RecallResponse = { [self] in
                     try await SearchTrace.$current.withValue(trace) {
                         let configuration = sources.withLock { $0 }
-                        let response = try await Search(recall: recall).run(request, sources: configuration.settings)
+                        // Typed search stays fast on debounced keystrokes by skipping the 4B ambient decider.
+                        let response = try await Search(recall: baseRecall).run(request, sources: configuration.settings)
                         try Task.checkCancellation()
                         // A settings update can remove a source while embedding is in flight.
                         guard sources.withLock({ $0.revision }) == configuration.revision else { throw CancellationError() }
@@ -305,6 +353,7 @@ public final class Engine: Sendable {
             }
             try await indexer.update(settings: settings)
             if changed {
+                await state.invalidateAccessProbe()
                 await startWatching()
                 Task.detached(priority: .medium) { await self.refresh() }
             }
@@ -328,6 +377,7 @@ public final class Engine: Sendable {
             try store.touch(path: path)
             return Data("{}".utf8)
         case .rescan:
+            await state.invalidateAccessProbe()
             try store.retryFailed()
             // Mark the scan active before acknowledging it, so the UI can't miss the start.
             let scan = await requestRefresh()
@@ -359,11 +409,32 @@ private actor EngineState {
     private var watcher: FileWatcher?
     var watchedFolders: [String] = []
     private var watcherRevision = -1
+    private struct AccessCache {
+        var settings: SourceSettings
+        var checkedAt: ContinuousClock.Instant
+        var value: (notes: Bool, messages: Bool, protected: Bool, unreadable: [String])
+    }
+    private var accessCache: AccessCache?
 
     func setReady(_ value: Bool) { ready = value }
     func setError(_ value: String?) { indexingError = value }
     func setScanError(_ value: String?, source: ItemSource) { scanErrors[source] = value }
     func setWatcherError(_ value: String?) { watcherError = value }
+    func invalidateAccessProbe() { accessCache = nil }
+    func accessProbe(
+        sources: SourceSettings,
+        probe: () -> (notes: Bool, messages: Bool, protected: Bool, unreadable: [String])
+    ) -> (notes: Bool, messages: Bool, protected: Bool, unreadable: [String]) {
+        if let cached = accessCache, cached.settings == sources {
+            let allOK = cached.value.notes && (!sources.messages || cached.value.messages)
+                && cached.value.protected && cached.value.unreadable.isEmpty
+            let ttl: Duration = allOK ? .seconds(30) : .seconds(10)
+            if ContinuousClock.now - cached.checkedAt < ttl { return cached.value }
+        }
+        let value = probe()
+        accessCache = AccessCache(settings: sources, checkedAt: .now, value: value)
+        return value
+    }
     func requestScan(_ operation: @escaping @Sendable () async -> Void) -> Task<Void, Never> {
         if let scan { return scan }
         let task = Task(priority: .medium) {
@@ -435,12 +506,21 @@ public final class FileWatcher: @unchecked Sendable {
         let queue: DispatchQueue
         private var pending = FileChanges()
         private var scheduled = false
+        private var directoryCache: [String: Bool] = [:]
 
         init(queue: DispatchQueue, acceptsDirectory: @escaping @Sendable (String) -> Bool,
              handler: @escaping @Sendable (FileChanges) -> Void) {
             self.queue = queue
             self.handler = handler
             self.acceptsDirectory = acceptsDirectory
+        }
+
+        func accepts(_ directory: String) -> Bool {
+            if let cached = directoryCache[directory] { return cached }
+            let accepted = acceptsDirectory(directory)
+            if directoryCache.count >= 2_048 { directoryCache.removeAll(keepingCapacity: true) }
+            directoryCache[directory] = accepted
+            return accepted
         }
 
         func receive(_ changes: FileChanges) {
@@ -453,6 +533,7 @@ public final class FileWatcher: @unchecked Sendable {
                 guard let self else { return }
                 let changes = self.pending
                 self.pending = FileChanges()
+                self.directoryCache.removeAll(keepingCapacity: true)
                 self.scheduled = false
                 self.handler(changes)
             }
@@ -479,7 +560,7 @@ public final class FileWatcher: @unchecked Sendable {
             let callback = Unmanaged<Callback>.fromOpaque(info).takeUnretainedValue()
             let array = unsafeBitCast(paths, to: NSArray.self) as? [String] ?? []
             callback.receive(FileChanges(paths: Array(array.prefix(count)), flags: Array(UnsafeBufferPointer(start: flags, count: min(count, array.count))),
-                                         acceptsDirectory: callback.acceptsDirectory))
+                                         acceptsDirectory: callback.accepts))
         }
         let flags = UInt32(kFSEventStreamCreateFlagFileEvents | kFSEventStreamCreateFlagUseCFTypes
                            | kFSEventStreamCreateFlagNoDefer | kFSEventStreamCreateFlagWatchRoot)
@@ -493,13 +574,14 @@ public final class FileWatcher: @unchecked Sendable {
 
     deinit {
         if let stream {
-            let stop = {
+            nonisolated(unsafe) let stream = stream
+            let stop: @Sendable () -> Void = {
                 FSEventStreamStop(stream)
                 FSEventStreamInvalidate(stream)
                 FSEventStreamRelease(stream)
             }
             if DispatchQueue.getSpecific(key: queueKey) != nil { stop() }
-            else { queue.sync(execute: stop) }
+            else { queue.async(execute: stop) }
         }
     }
 }

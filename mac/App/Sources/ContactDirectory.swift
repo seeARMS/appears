@@ -27,11 +27,17 @@ final class ContactDirectory {
         self.enabled = enabled
         if !enabled { clear() }
         if observers.isEmpty {
-            observers = [Notification.Name.CNContactStoreDidChange, NSApplication.didBecomeActiveNotification].map { name in
-                NotificationCenter.default.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
-                    Task { @MainActor [weak self] in await self?.refresh(force: true) }
-                }
+            let storeObserver = NotificationCenter.default.addObserver(
+                forName: .CNContactStoreDidChange, object: nil, queue: .main
+            ) { [weak self] _ in
+                Task { @MainActor [weak self] in await self?.refresh(force: true) }
             }
+            let activeObserver = NotificationCenter.default.addObserver(
+                forName: NSApplication.didBecomeActiveNotification, object: nil, queue: .main
+            ) { [weak self] _ in
+                Task { @MainActor [weak self] in self?.checkAuthorization() }
+            }
+            observers = [storeObserver, activeObserver]
         }
         Task { await refresh(force: true) }
     }
@@ -48,7 +54,7 @@ final class ContactDirectory {
             reloadRequested = reloadRequested || force
             return
         }
-        guard force || changed || Date().timeIntervalSince(lastLoaded) > 60 else { return }
+        guard force || changed || Date().timeIntervalSince(lastLoaded) > 300 else { return }
         let expected = generation
         let task = Task.detached(priority: .utility) { try? MessageContacts.load() }
         loading = task
@@ -106,9 +112,25 @@ final class ContactDirectory {
 /// A message's contact photo, or initials when the contact has no photo. Attached photos
 /// keep their own preview and never use a person's avatar in place of the actual image.
 struct ContactAvatar: View {
+    private static let cache: NSCache<NSData, NSImage> = {
+        let cache = NSCache<NSData, NSImage>()
+        cache.countLimit = 128
+        return cache
+    }()
+
     let presentation: MessageContacts.Presentation?
+
+    private var image: NSImage? {
+        guard let data = presentation?.photo else { return nil }
+        let key = data as NSData
+        if let cached = Self.cache.object(forKey: key) { return cached }
+        guard let decoded = NSImage(data: data) else { return nil }
+        Self.cache.setObject(decoded, forKey: key)
+        return decoded
+    }
+
     var body: some View {
-        if let data = presentation?.photo, let image = NSImage(data: data) {
+        if let image {
             Image(nsImage: image).resizable().aspectRatio(contentMode: .fill)
         } else if let initials = presentation?.initials {
             Text(initials).font(.system(size: 13, weight: .medium)).foregroundStyle(Theme.mutedForeground)

@@ -26,7 +26,7 @@ public actor LightningDecider: Decider {
         let labelIDs: [Int]
     }
 
-    public init(folder: URL, idleUnload: Duration = .seconds(300)) {
+    public init(folder: URL, idleUnload: Duration = .seconds(90)) {
         self.folder = folder
         self.idleUnload = idleUnload
         modelID = "h2o-lightning-4b@\(folder.lastPathComponent)/\(DecisionPrompt.fingerprint)"
@@ -56,7 +56,10 @@ public actor LightningDecider: Decider {
         let rows = state.model.embeddings.rows(MLXArray(labels.map(Int32.init))).asType(.float32)
         let logits = matmul(rows, hidden)
         eval(logits)
-        return try DecisionPrompt.probabilities(logits.asArray(Float.self).map(Double.init))
+        let scores = logits.asArray(Float.self).map(Double.init)
+        // Release intermediate prefill activation buffers right away while keeping weights warm.
+        Memory.clearCache()
+        return try DecisionPrompt.probabilities(scores)
     }
 
     /// A rendered prompt's token ids, for tests.
@@ -118,21 +121,28 @@ public actor LightningDecider: Decider {
         let model = try Qwen35Model(folder: folder)
         // swift-transformers doesn't know the class name "Qwen3_5Tokenizer"; it's Qwen2's
         // byte-level BPE, and the tests check every token against the Python tokenizer.
-        func config(_ name: String, override: [String: Any] = [:]) throws -> Config {
-            guard var object = try JSONSerialization.jsonObject(with: Data(contentsOf: folder.appending(path: name))) as? [String: Any] else {
+        func jsonObject(_ name: String) throws -> [String: Any] {
+            guard let object = try JSONSerialization.jsonObject(with: Data(contentsOf: folder.appending(path: name))) as? [String: Any] else {
                 throw DecisionError.invalid("unreadable \(name)")
             }
-            object.merge(override) { $1 }
-            return Config(Dictionary(uniqueKeysWithValues: object.map { ($0.key as NSString, $0.value) }))
+            return object
         }
+        func toConfig(_ object: [String: Any]) -> Config {
+            Config(Dictionary(uniqueKeysWithValues: object.map { ($0.key as NSString, $0.value) }))
+        }
+        var tokenizerConfig = try jsonObject("tokenizer_config.json")
+        tokenizerConfig["tokenizer_class"] = "Qwen2Tokenizer"
+        let tokenizerJSON = try jsonObject("tokenizer.json")
         let tokenizer = try AutoTokenizer.from(
-            tokenizerConfig: config("tokenizer_config.json", override: ["tokenizer_class": "Qwen2Tokenizer"]),
-            tokenizerData: config("tokenizer.json"))
-        struct Added: Decodable { let content: String; let id: Int }
-        struct File: Decodable { let added_tokens: [Added] }
-        let added = try JSONDecoder().decode(File.self, from: Data(contentsOf: folder.appending(path: "tokenizer.json"))).added_tokens
+            tokenizerConfig: toConfig(tokenizerConfig),
+            tokenizerData: toConfig(tokenizerJSON))
+        // Read added_tokens from the already-parsed tokenizer.json instead of parsing 20 MB twice.
+        let added = (tokenizerJSON["added_tokens"] as? [[String: Any]] ?? []).compactMap { entry -> (String, Int)? in
+            guard let content = entry["content"] as? String, let id = entry["id"] as? Int else { return nil }
+            return (content, id)
+        }
         // Longest first, so one special token can't hide a longer one that starts the same way.
-        let specials = added.map { ($0.content, $0.id) }.sorted { $0.0.count > $1.0.count }
+        let specials = added.sorted { $0.0.count > $1.0.count }
         let state = Loaded(model: model, tokenizer: tokenizer, specials: specials, labelIDs: [])
         // Each label must be exactly one token after the prefill and a space (the shim's check).
         let prefix = encode(DecisionPrompt.prefill, state)
@@ -166,6 +176,6 @@ public actor LightningDecider: Decider {
     private func unloadIfIdle() {
         guard ContinuousClock.now - lastUse >= idleUnload else { return }
         loaded = nil
-        MLX.GPU.clearCache()
+        Memory.clearCache()
     }
 }

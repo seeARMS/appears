@@ -8,7 +8,7 @@ func verifyMatchAlerts(suggestions: [Suggestion], status: EngineStatus) async {
     let defaults = UserDefaults(suiteName: suite)!
     defer { defaults.removePersistentDomain(forName: suite) }
     precondition(AppSettings(defaults: defaults).matchAlertStyle == .motion)
-    precondition(AppSettings(defaults: defaults).dwell == 1, "New installations must default to one second")
+    precondition(AppSettings(defaults: defaults).dwell == 3, "New installations must default to three seconds")
     defaults.set(15.0, forKey: "dwell")
     precondition(AppSettings(defaults: defaults).dwell == 15, "An explicit longer wait must survive relaunch")
     defaults.removeObject(forKey: "dwell")

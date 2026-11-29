@@ -85,16 +85,76 @@ public enum Extractor {
 
     // MARK: - Text
 
+    /// Plain text / HTML read cap: 12 chunks × 1,600 chars is ~19.2 KB, so reading at most
+    /// 128 KB covers tag-heavy HTML while avoiding regex passes across 2 MB files only to drop 99%.
+    private static let maxTextReadBytes = 128 << 10
+
+    private static func readBoundedData(_ url: URL, limit: Int = maxTextReadBytes) -> Data? {
+        guard let handle = try? FileHandle(forReadingFrom: url) else { return nil }
+        defer { try? handle.close() }
+        return try? handle.read(upToCount: limit)
+    }
+
+    /// Drops an incomplete trailing UTF-8 multibyte sequence when a file was truncated at `maxTextReadBytes`.
+    private static func trimIncompleteUTF8Tail(_ data: Data) -> Data {
+        guard !data.isEmpty else { return data }
+        let start = max(0, data.count - 4)
+        for index in stride(from: data.count - 1, through: start, by: -1) {
+            let byte = data[index]
+            if byte & 0x80 == 0 { return data } // ASCII ends cleanly
+            if byte & 0xC0 == 0xC0 { // Leading byte of a multibyte scalar
+                let expected: Int
+                if byte & 0xE0 == 0xC0 { expected = 2 }
+                else if byte & 0xF0 == 0xE0 { expected = 3 }
+                else if byte & 0xF8 == 0xF0 { expected = 4 }
+                else { return data }
+                let remaining = data.count - index
+                return remaining < expected ? data.prefix(index) : data
+            }
+        }
+        return data
+    }
+
+    /// Decodes bounded bytes without ever falling back to reading the entire file from disk.
+    static func decodeBoundedText(_ data: Data) -> String {
+        guard !data.isEmpty else { return "" }
+        // Handle UTF-16 BOMs first so odd-byte truncation at the read cap still decodes cleanly.
+        if data.count >= 2 {
+            let b0 = data[data.startIndex], b1 = data[data.index(after: data.startIndex)]
+            if (b0 == 0xFF && b1 == 0xFE) || (b0 == 0xFE && b1 == 0xFF) {
+                let evenCount = data.count & ~1
+                let slice = data.prefix(evenCount)
+                let encoding: String.Encoding = (b0 == 0xFF) ? .utf16LittleEndian : .utf16BigEndian
+                if let text = String(data: slice, encoding: encoding) {
+                    return text.hasPrefix("\u{FEFF}") ? String(text.dropFirst()) : text
+                }
+                // Drop a trailing unpaired surrogate code unit if the 128 KB cut split a surrogate pair.
+                if evenCount >= 4, let text = String(data: data.prefix(evenCount - 2), encoding: encoding) {
+                    return text.hasPrefix("\u{FEFF}") ? String(text.dropFirst()) : text
+                }
+            }
+        }
+        let utf8Slice = trimIncompleteUTF8Tail(data)
+        if let text = String(data: utf8Slice, encoding: .utf8) {
+            return text.hasPrefix("\u{FEFF}") ? String(text.dropFirst()) : text
+        }
+        var converted: NSString?
+        let detected = NSString.stringEncoding(for: data, encodingOptions: nil, convertedString: &converted, usedLossyConversion: nil)
+        if detected != 0, let converted {
+            return converted as String
+        }
+        return String(decoding: utf8Slice, as: UTF8.self)
+    }
+
     static func readText(_ url: URL) -> String? {
         let ext = url.pathExtension.lowercased()
         switch ext {
         case "txt", "md", "markdown":
-            if let text = try? String(contentsOf: url, encoding: .utf8) { return text }
-            var encoding = String.Encoding.utf8
-            return try? String(contentsOf: url, usedEncoding: &encoding)
+            guard let data = readBoundedData(url) else { return nil }
+            return decodeBoundedText(data)
         case "html", "htm":
-            guard let data = try? Data(contentsOf: url) else { return nil }
-            return stripHTML(String(decoding: data, as: UTF8.self))
+            guard let data = readBoundedData(url) else { return nil }
+            return stripHTML(decodeBoundedText(data))
         case "rtf":
             return try? NSAttributedString(url: url, options: [.documentType: NSAttributedString.DocumentType.rtf], documentAttributes: nil).string
         case "docx":
@@ -165,9 +225,10 @@ public enum Extractor {
     // MARK: - PDF
 
     static func extractPDF(_ url: URL, item: Item) async -> Extraction? {
-        guard let document = PDFDocument(url: url), !document.isLocked else { return nil }
+        guard !Task.isCancelled, let document = PDFDocument(url: url), !document.isLocked else { return nil }
         var extraction = Extraction()
         for index in 0..<min(document.pageCount, maxPages) {
+            if Task.isCancelled { return nil }
             guard let page = document.page(at: index) else { continue }
             let text = (page.string ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
             let number = index + 1
@@ -176,6 +237,7 @@ public enum Extractor {
             } else if let image = render(page) {
                 // A scan, or a page that's mostly a picture.
                 let ocr = await recognizeText(in: image)
+                if Task.isCancelled { return nil }
                 extraction.images.append((.page(number), image, ocr.isEmpty ? text : ocr))
                 if ocr.count >= 80 { extraction.texts.append((.page(number), ocr)) }
             }

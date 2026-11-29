@@ -25,6 +25,7 @@ public actor TextEncoder {
     private let tokenizer: any Tokenizer
     private var vision: VisionModel?
     private var audio: AudioModel?
+    private var imageTokenCache: [Int: [Int]] = [:]
     public init(directory: URL, float32: Bool = false, progress: (@Sendable (String) -> Void)? = nil) async throws {
         progress?("loading_tokenizer")
         tokenizer = try await AutoTokenizer.from(modelFolder: directory)
@@ -57,8 +58,11 @@ public actor TextEncoder {
     }
     public func imageTokenIDs(softTokenCount: Int) throws -> [Int] {
         guard (1...280).contains(softTokenCount) else { throw EmbeddingError.invalid("Image soft-token count must be 1...280") }
+        if let cached = imageTokenCache[softTokenCount] { return cached }
         let text = "<|image>" + String(repeating:"<|image|>",count:softTokenCount) + "<image|>"
-        return tokenizer.encode(text:text,addSpecialTokens:true)
+        let ids = tokenizer.encode(text:text,addSpecialTokens:true)
+        imageTokenCache[softTokenCount] = ids
+        return ids
     }
     public func encodeImage(_ image: PreparedImage, dimensions: Int = 768) throws -> [Float] {
         guard let vision else { throw EmbeddingError.invalid("Load vision weights with enableVision first") }

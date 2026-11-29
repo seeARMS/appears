@@ -154,7 +154,7 @@ struct Qwen35Model {
     /// The final normalized hidden state at the last position of `ids`.
     func lastHidden(_ ids: [Int32]) -> MLXArray {
         var h = embeddings.rows(MLXArray(ids)).expandedDimensions(axis: 0)  // [1, T, hidden]
-        for layer in layers {
+        for (index, layer) in layers.enumerated() {
             let x = MLXFast.rmsNorm(h, weight: layer.inputNorm, eps: configuration.epsilon)
             if let attention = layer.attention {
                 h = h + attend(x, attention)
@@ -163,6 +163,9 @@ struct Qwen35Model {
             }
             let y = MLXFast.rmsNorm(h, weight: layer.postNorm, eps: configuration.epsilon)
             h = h + layer.down(silu(layer.gate(y)) * layer.up(y))
+            // Materialize every 4 layers so intermediate float32 activations aren't retained
+            // across all 36 layers in a single lazy graph.
+            if (index + 1) % 4 == 0 { eval(h) }
         }
         let last = h[0, h.dim(1) - 1]
         return MLXFast.rmsNorm(last, weight: norm, eps: configuration.epsilon)
