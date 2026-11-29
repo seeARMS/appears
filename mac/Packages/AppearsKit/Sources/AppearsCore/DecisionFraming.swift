@@ -1,9 +1,16 @@
 import Foundation
+import Synchronization
 
 /// How a lookup is put to the decision model: what the person is doing (the record), what
 /// Appears needs to know (the question), and the candidates as options, plus "none". Only the
 /// active question decides when there is one; the surrounding screen is context for it.
 enum DecisionFraming {
+    private static let monthYearFormatter = Mutex<DateFormatter>({
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.dateFormat = "MMMM yyyy"
+        return formatter
+    }())
     /// Candidates per decision; the model decides best with up to about 16 options, and one
     /// of them is "none".
     static let candidates = DecisionPrompt.maximumOptions - 1
@@ -54,14 +61,17 @@ enum DecisionFraming {
             DecisionOption(name: "i\(index + 1)", description: describe(candidate, openConversations: openConversations,
                                                                            text: texts[candidate.id]))
         } + [DecisionOption(name: none, description: noneText)]
-        return DecisionRequest(record: record(context, kind: kind, conversation: !openConversations.isEmpty),
+        return DecisionRequest(record: record(context, kind: kind, conversation: !openConversations.isEmpty,
+                                              includeVisibleContext: !plan.isSelection && query.recallIntent),
                                question: question, options: options)
     }
 
-    /// What the person is doing. For a question or a draft, just where they are: the screen
-    /// around it can discover candidates but must not decide for them. When only looking,
-    /// the window itself is the record.
-    static func record(_ context: ContextSnapshot, kind: Kind, conversation: Bool = false) -> String {
+    /// What the person is doing. For an explicit selection or an ordinary draft, only where they
+    /// are (never surrounding screen text, so old chat history can't turn an unrelated draft into
+    /// a match). When the draft explicitly asks to recall something ("what was the password again?",
+    /// "I'll send you our itinerary"), a short tail of what's visible in the window is included so
+    /// the model knows what "the password" or "our itinerary" refers to.
+    static func record(_ context: ContextSnapshot, kind: Kind, conversation: Bool = false, includeVisibleContext: Bool = false) -> String {
         var place = context.appName.isEmpty ? "The person's Mac" : "The person is in \(context.appName)"
         let title = QueryBuilder.cleanTitle(context.windowTitle, app: context.appName)
         if !title.isEmpty { place += ", in “\(clip(title, 200))”" }
@@ -75,10 +85,18 @@ enum DecisionFraming {
                 + (details.isEmpty ? "" : "\nEvent details:\n" + details)
         }
         var found = "\(place). Appears found these items in their own files, notes and messages."
-        if conversation { found += " Messages marked “in the open conversation” are from the conversation they are in now." }
-        guard kind == .looking else { return found }
-        let visible = clip(QueryBuilder.clean(context.visibleText), 2_000)
-        return visible.isEmpty ? found : found + "\nOn screen:\n" + visible
+        if conversation {
+            found += " Messages marked “in the open conversation” are from the conversation they are in now; messages marked “in another conversation” are from a different conversation. When the open conversation answers the question, prefer it over another conversation; otherwise an answer from another conversation still counts."
+        }
+        if kind == .looking {
+            let visible = clip(QueryBuilder.clean(context.visibleText, allowQuotedFallback: true), 2_000)
+            return visible.isEmpty ? found : found + "\nOn screen:\n" + visible
+        }
+        guard includeVisibleContext else { return found }
+        let visible = QueryBuilder.clean(context.visibleText, allowQuotedFallback: true)
+        guard !visible.isEmpty else { return found }
+        let recent = visible.count <= 500 ? visible : "…" + String(visible.suffix(500))
+        return found + "\nRecent context in this window:\n" + recent
     }
 
     /// "Messages · Rowan Ellis · March 2026: the passage". The quoted text is `text` when the
@@ -93,14 +111,16 @@ enum DecisionFraming {
         case .notes: source = "Note"
         case .file: source = item.kind.label
         }
-        if let chat = item.message?.chatID, openConversations.contains(chat) { source += ", in the open conversation" }
-        let formatter = DateFormatter()
-        formatter.locale = Locale(identifier: "en_US_POSIX")
-        formatter.dateFormat = "MMMM yyyy"
+        if let chat = item.message?.chatID, openConversations.contains(chat) {
+            source += ", in the open conversation"
+        } else if item.source == .messages, !openConversations.isEmpty {
+            source += ", in another conversation"
+        }
+        let formattedDate = monthYearFormatter.withLock { $0.string(from: item.modified) }
         let text = text ?? candidate.evidence?.text ?? (candidate.unit.text.isEmpty ? candidate.snippet : candidate.unit.text)
         let flat = text.replacingOccurrences(of: "\\s*\\n\\s*", with: " / ", options: .regularExpression)
         let body = flat.isEmpty ? (item.kind == .image ? "a picture with no readable text" : "no text") : clip(flat, 500)
-        return "\(source) · \(clip(item.title, 120)) · \(formatter.string(from: item.modified)): \(body)"
+        return "\(source) · \(clip(item.title, 120)) · \(formattedDate): \(body)"
     }
 
     static func clip(_ text: String, _ limit: Int) -> String {

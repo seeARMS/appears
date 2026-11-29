@@ -11,8 +11,9 @@ enum DiscussionLink {
             let raw = String(text[range]).lowercased()
             let currency = raw.contains { "$€£".contains($0) }
             let token = raw.filter { !$0.isWhitespace && !"$€£,".contains($0) }
-            // A year alone is too broad a connection. Currency amounts, short numbers,
-            // decimals and alphanumeric references retain their complete value.
+            // A year or bare single-digit integer ("5 mins", "2 kids") is too broad a connection.
+            // Currency amounts, multi-digit numbers, decimals and alphanumeric references keep their value.
+            if !currency, token.allSatisfy(\.isNumber), token.count < 2 { return nil }
             if !currency, let year = Int(token), (1900...2100).contains(year) { return nil }
             return token
         })

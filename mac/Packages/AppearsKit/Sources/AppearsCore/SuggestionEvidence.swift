@@ -10,7 +10,8 @@ public struct SuggestionEvidence: Sendable {
     public let isQuotation: Bool
     public let metadata: String
 
-    public init(_ suggestion: Suggestion, terms: [String] = [], style: Style = .related, sourceText: String? = nil) {
+    public init(_ suggestion: Suggestion, terms: [String] = [], style: Style = .related,
+                sourceText: String? = nil, evidenceText: String? = nil) {
         let parts = suggestion.reason.components(separatedBy: " · ")
         let reason = parts.first ?? ""
         let specific = !reason.isEmpty && reason != "Related" && reason != "Looks related"
@@ -20,7 +21,7 @@ public struct SuggestionEvidence: Sendable {
         self.metadata = metadata.joined(separator: " · ")
 
         if let evidence = suggestion.evidence {
-            segments = Self.segments(evidence.text, terms: terms.map(Self.clean))
+            segments = Self.segments(evidenceText ?? evidence.text, terms: terms.map(Self.clean))
             isQuotation = true
             return
         }

@@ -77,8 +77,9 @@ public struct ContextSnapshot: Sendable, Codable, Equatable {
     }
 
     /// Identifies the current draft and selection, plus the start of the window's text.
-    /// Hashed with a per-install salt so it can't be reversed into words. Changes at the
-    /// end of a long draft count too; whitespace alone doesn't.
+    /// Hashed with a per-install salt so it can't be reversed into words. Keeping only the
+    /// opening prefix of `visibleText` avoids invalidating results when a timed AX tree walk
+    /// stops at slightly different tail nodes across captures of the same window.
     public func fingerprint(salt: String) -> String {
         let normalized = [bundleID, windowTitle, documentPath ?? "", url ?? "",
                           QueryBuilder.clean(focusedText),

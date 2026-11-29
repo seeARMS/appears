@@ -127,8 +127,11 @@ struct MatchToastView: View {
 
     private var evidence: SuggestionEvidence {
         let source = suggestion.unit.text.isEmpty ? suggestion.snippet : suggestion.unit.text
-        return SuggestionEvidence(suggestion, terms: terms, style: .search,
-                                  sourceText: contacts.displayText(source, for: suggestion.item))
+        return SuggestionEvidence(
+            suggestion, terms: terms, style: .search,
+            sourceText: contacts.displayText(source, for: suggestion.item),
+            evidenceText: contacts.displayEvidenceText(for: suggestion)
+        )
     }
 
     var body: some View {

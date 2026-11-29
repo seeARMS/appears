@@ -10,6 +10,7 @@ public final class IndexStore: Sendable {
     public let url: URL
     private let pool: DatabasePool
     private let hasStatusCounts: Bool
+    private let hasChatIDColumn: Bool
     /// Turns words into the terms the full-text index stores, with its own tokenizer.
     private let stemmer: DatabaseQueue
 
@@ -41,6 +42,7 @@ public final class IndexStore: Sendable {
             config.busyMode = .timeout(5)
             pool = try DatabasePool(path: url.path, configuration: config)
             hasStatusCounts = try pool.read { try $0.tableExists("item_count") && $0.tableExists("unit_count") }
+            hasChatIDColumn = try pool.read { try $0.columns(in: "item").contains { $0.name == "chat_id" } }
             return
         }
         let folder = url.deletingLastPathComponent()
@@ -56,6 +58,7 @@ public final class IndexStore: Sendable {
         pool = try DatabasePool(path: url.path, configuration: config)
         try Self.migrator.migrate(pool)
         hasStatusCounts = true
+        hasChatIDColumn = true
         Self.protect(url)
     }
 
@@ -175,6 +178,45 @@ public final class IndexStore: Sendable {
                 CREATE INDEX IF NOT EXISTS item_never_show ON item(id) WHERE never_show = 1;
                 """)
         }
+        migrator.registerMigration("v8-chat-id") { db in
+            // Store Messages chat_id as a real integer column so scoped FTS and neighbour
+            // lookups never decode JSON blobs via json_extract(CAST(message AS TEXT), ...).
+            // Only item_message_chat_modified is indexed: messageNeighbours range-scans it,
+            // while messageHits is always driven by FTS5 MATCH before joining item by rowid.
+            try db.execute(sql: """
+                ALTER TABLE item ADD COLUMN chat_id INTEGER;
+                UPDATE item SET chat_id = json_extract(CAST(message AS TEXT), '$.chatID')
+                    WHERE source = 'messages' AND message IS NOT NULL;
+                CREATE INDEX IF NOT EXISTS item_message_chat_modified
+                    ON item(chat_id, modified) WHERE source = 'messages' AND kind = 'message' AND never_show = 0;
+                """)
+        }
+        migrator.registerMigration("v9-extractor-refresh") { db in
+            // Re-queue only the exact existing rows affected by the relaxed Stage 2 extractor
+            // thresholds without forcing a full re-index of unchanged documents or textless photos.
+            try db.execute(sql: """
+                DROP INDEX IF EXISTS item_message_chat_created;
+                UPDATE item SET state = 0
+                WHERE source = 'file' AND (
+                    -- Previously rejected cropped screenshots (now 160x48+).
+                    (kind = 'image' AND state = 2)
+                    -- Previously indexed images or scanned PDF pages with 12..79 chars of stored OCR
+                    -- on an image unit that lacked a corresponding text unit at that locator.
+                    OR (state = 1 AND kind IN ('image', 'pdf') AND EXISTS (
+                        SELECT 1 FROM unit img
+                        WHERE img.item_id = item.id AND img.kind = 1 AND length(img.text) >= 12
+                          AND NOT EXISTS (
+                              SELECT 1 FROM unit txt
+                              WHERE txt.item_id = item.id AND txt.kind = 0 AND txt.locator = img.locator
+                          )
+                    ))
+                    -- Previously metadata-only fallback documents (e.g. itemized receipts caught by looksLikeData).
+                    OR (state = 1 AND kind = 'document' AND metadata_only = 0 AND EXISTS (
+                        SELECT 1 FROM unit u WHERE u.item_id = item.id AND u.locator = 'whole'
+                    ))
+                );
+                """)
+        }
         return migrator
     }
 
@@ -249,13 +291,14 @@ public final class IndexStore: Sendable {
                 sql: """
                     UPDATE item SET title = ?, kind = ?, size = ?, created = ?, modified = ?,
                         last_used = MAX(COALESCE(last_used, 0), COALESCE(?, 0)), metadata_only = ?,
-                        message = ?, signature = ?, state = CASE WHEN ? THEN state ELSE 0 END
+                        message = ?, chat_id = ?, signature = ?, state = CASE WHEN ? THEN state ELSE 0 END
                     WHERE id = ?
                     """,
                 arguments: [
                     item.title, item.kind.rawValue, item.size, item.created.timeIntervalSince1970,
                     item.modified.timeIntervalSince1970, item.lastUsed?.timeIntervalSince1970,
-                    item.metadataOnly, try item.message.map { try encoder.encode($0) }, signature, unchanged, id,
+                    item.metadataOnly, try item.message.map { try encoder.encode($0) }, item.message?.chatID,
+                    signature, unchanged, id,
                 ]
             )
             return (id, !unchanged || (row["state"] as Int) == 0)
@@ -263,13 +306,14 @@ public final class IndexStore: Sendable {
         try db.execute(
             sql: """
                 INSERT INTO item (source, path, kind, title, size, created, modified, last_used,
-                                  metadata_only, signature, message)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                                  metadata_only, signature, message, chat_id)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
             arguments: [
                 item.source.rawValue, item.path, item.kind.rawValue, item.title, item.size,
                 item.created.timeIntervalSince1970, item.modified.timeIntervalSince1970,
-                item.lastUsed?.timeIntervalSince1970, item.metadataOnly, signature, try item.message.map { try encoder.encode($0) },
+                item.lastUsed?.timeIntervalSince1970, item.metadataOnly, signature,
+                try item.message.map { try encoder.encode($0) }, item.message?.chatID,
             ]
         )
         return (db.lastInsertedRowID, true)
@@ -726,9 +770,10 @@ public final class IndexStore: Sendable {
     /// out this conversation. Stable chat IDs are hints, never title-based exclusions.
     func messageHits(_ query: String, chatIDs: [Int64]?, limit: Int, newestFirst: Bool = false) throws -> [TextHit] {
         guard !query.isEmpty, chatIDs?.isEmpty != true else { return [] }
+        let chatExpr = hasChatIDColumn ? "item.chat_id" : "json_extract(CAST(item.message AS TEXT), '$.chatID')"
         return try pool.read { db in
             let marks = Array(repeating: "?", count: chatIDs?.count ?? 0).joined(separator: ",")
-            let scope = chatIDs == nil ? "" : "AND json_extract(CAST(item.message AS TEXT), '$.chatID') IN (\(marks))"
+            let scope = chatIDs == nil ? "" : "AND \(chatExpr) IN (\(marks))"
             let ordering = newestFirst ? "item.created DESC, rank" : "rank"
             return try Row.fetchAll(db, sql: """
                 SELECT unit_fts.rowid, bm25(unit_fts, 2.0, 1.0) AS rank
@@ -745,12 +790,13 @@ public final class IndexStore: Sendable {
     /// scored and, when Messages is available, revalidated against the original message.
     func messageNeighbours(of item: Item, limit: Int = 40) throws -> [(Item, Unit)] {
         guard let chat = item.message?.chatID else { return [] }
+        let chatExpr = hasChatIDColumn ? "item.chat_id" : "json_extract(CAST(item.message AS TEXT), '$.chatID')"
         return try pool.read { db in
             let rows = try Row.fetchAll(db, sql: """
                 SELECT item.*, unit.id AS uid, unit.kind AS ukind, unit.locator, unit.text
                 FROM item JOIN unit ON unit.item_id = item.id
                 WHERE item.source = 'messages' AND item.kind = 'message' AND item.never_show = 0
-                  AND json_extract(CAST(item.message AS TEXT), '$.chatID') = ?
+                  AND \(chatExpr) = ?
                   AND item.modified BETWEEN ? AND ? AND unit.kind = 0
                 ORDER BY abs(item.modified - ?) LIMIT ?
                 """, arguments: [chat, item.modified.timeIntervalSince1970 - 86_400,

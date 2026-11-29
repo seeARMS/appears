@@ -1,5 +1,6 @@
 import Foundation
 import NaturalLanguage
+import Synchronization
 
 /// Turns a context into what the engine searches with: a dense query (the most telling
 /// text, for the embedding) and named entities and rare words (for full-text search, where
@@ -45,7 +46,7 @@ public enum QueryBuilder {
     public static func build(_ context: ContextSnapshot, frequencies: ((([String]) -> (counts: [String: Int], total: Int))?) = nil) -> Query {
         let selection = clean(context.selection)
         let focused = clean(context.focusedText)
-        let visible = clean(context.visibleText)
+        let visible = clean(context.visibleText, allowQuotedFallback: true)
 
         // The selection says most clearly what you care about; then what you're writing; then
         // the window's title and the rest of what's visible.
@@ -128,27 +129,74 @@ public enum QueryBuilder {
     /// Drops what isn't the message: quoted replies, "On … wrote:" headers, signatures,
     /// and runs of whitespace.
     public static func clean(_ text: String) -> String {
+        clean(text, allowQuotedFallback: false)
+    }
+
+    /// Drops quoted replies and headers. When `allowQuotedFallback` is true (used only for visible
+    /// reading text, never focused compose editors) and nothing precedes a forwarded/quoted block,
+    /// falls back to reading the unquoted body.
+    public static func clean(_ text: String, allowQuotedFallback: Bool) -> String {
         guard !text.isEmpty else { return "" }
+        let rawLines = text.split(separator: "\n", omittingEmptySubsequences: false)
         var lines: [Substring] = []
-        for line in text.split(separator: "\n", omittingEmptySubsequences: false) {
+        var sawQuotedOrForwarded = false
+        for line in rawLines {
             let trimmed = line.trimmingCharacters(in: .whitespaces)
             if trimmed == "--" || trimmed == "-- " { break }
-            if trimmed.hasPrefix(">") { continue }
-            if trimmed.hasPrefix("On "), trimmed.hasSuffix("wrote:") { break }
-            if trimmed.hasPrefix("-----Original Message") { break }
+            if trimmed.hasPrefix(">") { sawQuotedOrForwarded = true; continue }
+            if trimmed.hasPrefix("On "), trimmed.hasSuffix("wrote:") { sawQuotedOrForwarded = true; break }
+            if trimmed.hasPrefix("-----Original Message") || trimmed.hasPrefix("---------- Forwarded message") {
+                sawQuotedOrForwarded = true
+                break
+            }
             if trimmed.hasPrefix("Sent from my") { continue }
             lines.append(line)
         }
-        return lines.joined(separator: "\n")
-            .replacingOccurrences(of: "[ \t]+", with: " ", options: .regularExpression)
+        let cleaned = normalizeWhitespace(lines.joined(separator: "\n"))
+        if !allowQuotedFallback || !cleaned.isEmpty || !sawQuotedOrForwarded { return cleaned }
+
+        // Reading a forwarded email or quoted message with no new text above it: strip the
+        // quote markers and headers rather than returning nothing.
+        var fallback: [String] = []
+        for line in rawLines {
+            var trimmed = line.trimmingCharacters(in: .whitespaces)
+            if trimmed == "--" || trimmed == "-- " { break }
+            if trimmed.hasPrefix("On "), trimmed.hasSuffix("wrote:") { continue }
+            if trimmed.hasPrefix("-----Original Message") || trimmed.hasPrefix("---------- Forwarded message") { continue }
+            if trimmed.hasPrefix("Sent from my") { continue }
+            while trimmed.hasPrefix(">") {
+                trimmed = String(trimmed.dropFirst()).trimmingCharacters(in: .whitespaces)
+            }
+            fallback.append(trimmed)
+        }
+        return normalizeWhitespace(fallback.joined(separator: "\n"))
+    }
+
+    private static func normalizeWhitespace(_ text: String) -> String {
+        text.replacingOccurrences(of: "[ \t]+", with: " ", options: .regularExpression)
             .replacingOccurrences(of: "\n{3,}", with: "\n\n", options: .regularExpression)
             .trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
-    /// Window titles often end with the app's name or a browser suffix.
+    /// Window titles often end with the app's name or a browser suffix (including Chrome profiles).
     static func cleanTitle(_ title: String, app: String) -> String {
         var title = title
-        for suffix in [" — \(app)", " - \(app)", " – \(app)", " - Google Chrome", " — Mozilla Firefox", " - Mozilla Firefox"] {
+        // Chrome appends " - Google Chrome" or " - Google Chrome - Profile Name".
+        if let chromeRange = title.range(of: " - Google Chrome", options: .backwards) {
+            let tail = title[chromeRange.upperBound...]
+            if tail.isEmpty || tail.hasPrefix(" - ") || tail.hasPrefix(" — ") {
+                title = String(title[..<chromeRange.lowerBound])
+            }
+        }
+        let suffixes = [
+            " — \(app)", " - \(app)", " – \(app)", " | \(app)",
+            " — Mozilla Firefox", " - Mozilla Firefox",
+            " — Arc", " - Arc", " – Arc",
+            " — Brave", " - Brave",
+            " - Microsoft Edge", " — Microsoft Edge",
+            " | Slack", " – Notion", " - Notion", " — Notion",
+        ]
+        for suffix in suffixes where !suffix.trimmingCharacters(in: .whitespaces).isEmpty {
             if title.hasSuffix(suffix) { title = String(title.dropLast(suffix.count)) }
         }
         return title.trimmingCharacters(in: .whitespaces)
@@ -232,25 +280,30 @@ public enum QueryBuilder {
         return parts
     }
 
-    /// Email addresses, phone numbers, street addresses, and order or invoice numbers.
+    private static let identifierDetector = Mutex<NSDataDetector?>(
+        try? NSDataDetector(types: NSTextCheckingResult.CheckingType([.phoneNumber, .address]).rawValue)
+    )
+    private static let identifierRegexes: [NSRegularExpression] = [
+        "[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\\.[A-Za-z]{2,}",
+        // Invoice, order, case and permit numbers: letters (any case) and digits with at least 4 digits.
+        "(?i)\\b(?:[a-z]{1,5}[-#]?)?\\d{4,}(?:-\\d+)*\\b",
+        // Short uppercase alphanumeric confirmation/booking codes (e.g. X7K9M2, AB49CD).
+        "\\b(?=[A-Z0-9]{5,10}\\b)(?=(?:[A-Z]*\\d){2})(?=(?:\\d*[A-Z]){2})[A-Z0-9]+\\b",
+    ].compactMap { try? NSRegularExpression(pattern: $0) }
+
+    /// Email addresses, phone numbers, street addresses, and order, confirmation or invoice numbers.
     public static func identifiers(in text: String) -> [String] {
         guard !text.isEmpty else { return [] }
         var found: [String] = []
-        let types: NSTextCheckingResult.CheckingType = [.phoneNumber, .address]
-        if let detector = try? NSDataDetector(types: types.rawValue) {
-            let range = NSRange(text.startIndex..., in: text)
+        let range = NSRange(text.startIndex..., in: text)
+        identifierDetector.withLock { detector in
+            guard let detector else { return }
             for match in detector.matches(in: text, range: range) {
                 if let r = Range(match.range, in: text) { found.append(String(text[r])) }
             }
         }
-        let patterns = [
-            "[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\\.[A-Za-z]{2,}",
-            // Invoice, order, case and permit numbers: letters and digits with at least 4 digits.
-            "\\b(?:[A-Z]{1,5}[-#]?)?\\d{4,}(?:-\\d+)*\\b",
-        ]
-        for pattern in patterns {
-            guard let regex = try? NSRegularExpression(pattern: pattern) else { continue }
-            for match in regex.matches(in: text, range: NSRange(text.startIndex..., in: text)) {
+        for regex in identifierRegexes {
+            for match in regex.matches(in: text, range: range) {
                 if let r = Range(match.range, in: text) {
                     let token = String(text[r])
                     // Years and long plain numbers are noise.

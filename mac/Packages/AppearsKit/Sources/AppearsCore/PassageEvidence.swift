@@ -19,6 +19,12 @@ public struct PassageEvidence: Sendable, Codable, Hashable {
     public var sources: [Source]
     public var cosine: Double
 
+    /// True when the quoted passage was read directly from live `chat.db` message bodies,
+    /// which carry no indexed `"<sender>: "` prefixes and must be shown and copied verbatim.
+    public var hasLiveMessageBody: Bool {
+        sources.contains { $0.message != nil }
+    }
+
     /// Identities, rather than conversation names or similar wording, define duplicates.
     func overlaps(_ other: Self) -> Bool {
         // Supporting context may be shared by distinct follow-ups. Compare the
@@ -338,6 +344,13 @@ final class PassageSelector: Sendable {
         return unique
     }
 
+    /// SQLite stores timestamps as IEEE-754 doubles, which can drift by sub-microsecond ULP
+    /// rounding across round-trips between `chat.db` nanoseconds and `index.sqlite`. Allow a
+    /// 0.1 ms tolerance so valid Messages photos aren't dropped while real edits still invalidate.
+    static func datesMatch(_ a: Date, _ b: Date) -> Bool {
+        abs(a.timeIntervalSince(b)) < 1e-4
+    }
+
     /// Keeps only results whose sources still stand: nothing hidden ("Never show this") or
     /// excluded, no message unsent, deleted or edited, and every quote still the source's own
     /// text. Run after anything that waits on a model, so a change made meanwhile can't leave a
@@ -354,7 +367,7 @@ final class PassageSelector: Sendable {
             func validPhoto(_ item: Item) -> Bool {
                 guard !hiddenPhotos.contains(item.id), let reference = item.message, let message = current[reference.rowID]?.message,
                       message.isSearchable, message.guid == reference.guid, message.chatID == reference.chatID,
-                      max(message.date, message.editedAt ?? .distantPast) == item.modified,
+                      datesMatch(max(message.date, message.editedAt ?? .distantPast), item.modified),
                       let path = reference.attachmentPath, messages.containsLocalPhoto(in: message, path: path) else { return false }
                 return true
             }
@@ -368,7 +381,7 @@ final class PassageSelector: Sendable {
                     guard let reference = source.message else { return true }
                     guard let message = current[reference.rowID]?.message, message.isSearchable,
                           message.guid == reference.guid, message.chatID == reference.chatID,
-                          max(message.date, message.editedAt ?? .distantPast) == source.modified,
+                          datesMatch(max(message.date, message.editedAt ?? .distantPast), source.modified),
                           let text = message.text,
                           source.utf16Location + source.utf16Length <= (text as NSString).length else { return false }
                     verified.append((text as NSString).substring(with: NSRange(location: source.utf16Location, length: source.utf16Length)))
@@ -391,7 +404,8 @@ final class PassageSelector: Sendable {
                 guard !hidden.contains(source.itemID) else { return false }
                 if source.message != nil { return true }
                 guard let unit = currentUnits[source.unitID], unit.itemID == source.itemID,
-                      currentItems[source.itemID]?.modified == source.modified,
+                      let currentModified = currentItems[source.itemID]?.modified,
+                      datesMatch(currentModified, source.modified),
                       NSMaxRange(NSRange(location: source.utf16Location, length: source.utf16Length)) <= (unit.text as NSString).length else { return false }
                 indexedQuotes.append((unit.text as NSString).substring(with: NSRange(location: source.utf16Location, length: source.utf16Length)))
                 return true
@@ -404,23 +418,25 @@ final class PassageSelector: Sendable {
     /// All offsets address the unmodified source string. Sentence boundaries are generic;
     /// no topic words, acronym lists or generated answers are involved in segmentation.
     static func passages(_ text: String, item: Item, unit: Unit, message: MessageReference?, modified: Date) -> [Passage] {
+        let cap = 24
         var ranges: [Range<String.Index>] = []
         let length = (text as NSString).length
         guard length > 0 else { return [] }
         var rangeCount = 0
         var previousSourceEnd = text.startIndex
         var previousUTF16End = 0
-        var sampled = Array<(range: Range<String.Index>, distance: Int)?>(repeating: nil, count: 24)
+        var sampled = Array<(range: Range<String.Index>, distance: Int)?>(repeating: nil, count: cap)
         func admit(_ range: Range<String.Index>) {
             rangeCount += 1
-            if ranges.count < 24 { ranges.append(range) }
+            if ranges.count < cap { ranges.append(range) }
             let location = previousUTF16End + text[previousSourceEnd..<range.lowerBound].utf16.count
             let size = text[range].utf16.count
             previousSourceEnd = range.upperBound
             previousUTF16End = location + size
             let middle = location + size / 2
-            let slot = min(23, (middle * 23 + length / 2) / length)
-            let distance = abs(middle * 23 - slot * length)
+            let lastSlot = cap - 1
+            let slot = min(lastSlot, (middle * lastSlot + length / 2) / length)
+            let distance = abs(middle * lastSlot - slot * length)
             if sampled[slot] == nil || distance < sampled[slot]!.distance {
                 sampled[slot] = (range, distance)
             }
@@ -452,7 +468,7 @@ final class PassageSelector: Sendable {
                 return true
             }
         }
-        if rangeCount > 24 { ranges = sampled.compactMap { $0?.range } }
+        if rangeCount > cap { ranges = sampled.compactMap { $0?.range } }
         var combined = ranges
         for pair in zip(ranges, ranges.dropFirst()) {
             let range = pair.0.lowerBound..<pair.1.upperBound

@@ -206,9 +206,30 @@ public struct Recall: Sendable {
         }
         // One query vector: the words, the picture, or both blended. Text and image vectors share
         // one space, so the picture finds other pictures of the same thing and text about it.
+        // For an observed draft (not an explicit selection), also embed a combined draft+surrounding
+        // query in the same batch so underspecified replies ("what was the password again?") can
+        // discover candidates from the incoming message or email subject.
+        var contextualDense: String?
+        if hasText, plan.hasActiveText, !plan.isSelection, let surrounding = plan.surrounding {
+            let title = QueryBuilder.cleanTitle(surrounding.windowTitle, app: surrounding.appName)
+            let recipients = surrounding.recipients.joined(separator: ", ")
+            let visible = QueryBuilder.clean(surrounding.visibleText, allowQuotedFallback: true)
+            let recentVisible = visible.count <= 600 ? visible : String(visible.suffix(600))
+            var extras: [String] = []
+            if !title.isEmpty { extras.append(title) }
+            if !recipients.isEmpty { extras.append("To: " + recipients) }
+            if !recentVisible.isEmpty { extras.append(recentVisible) }
+            if !extras.isEmpty {
+                contextualDense = String(([query.dense] + extras).joined(separator: "\n").prefix(QueryBuilder.denseBudget))
+            }
+        }
         var queryVector: [Float]
+        var contextualVector: [Float]? = nil
         if hasText {
-            queryVector = try await embedder.embed(queries: [query.dense])[0]
+            let queries = contextualDense.map { [query.dense, $0] } ?? [query.dense]
+            let embedded = try await embedder.embed(queries: queries)
+            queryVector = embedded[0]
+            if embedded.count > 1 { contextualVector = embedded[1] }
             if let picture {
                 let w = Float(settings.pictureWeight)
                 queryVector = VectorMath.normalized(zip(queryVector, picture).map { (1 - w) * $0 + w * $1 })
@@ -223,6 +244,8 @@ public struct Recall: Sendable {
         let textHits = vectors.search(queryVector, kind: .text, limit: plan.hasActiveText ? 2_048 : 200)
         try Task.checkCancellation()
         let imageHits = vectors.search(queryVector, kind: .image, limit: 60)
+        let contextualTextHits = contextualVector.map { vectors.search($0, kind: .text, limit: 128) } ?? []
+        let contextualImageHits = contextualVector.map { vectors.search($0, kind: .image, limit: 24) } ?? []
         SearchTrace.current?.record(.vector, since: vectorStarted)
         try Task.checkCancellation()
         let fullTextStarted = ContinuousClock.now
@@ -230,9 +253,11 @@ public struct Recall: Sendable {
         let scopedHits = try store.messageHits(query.fullText, chatIDs: Array((context.messageChatIDs ?? []).prefix(8)), limit: 128)
         // Independent temporal coverage within a resolved conversation. Years of
         // repeated wording cannot consume every slot before a new discussion is read.
-        // This discovers candidates; age never raises their final evidence score.
+        // Use the highest-IDF non-conversational terms so common chat filler ("just",
+        // "like", "not") doesn't fill every newest-first slot with noise.
+        let recentQuery = lexical.topIDFQuery.isEmpty ? query.fullText : lexical.topIDFQuery
         var recentHits = plan.hasActiveText
-            ? try store.messageHits(query.fullText, chatIDs: Array((context.messageChatIDs ?? []).prefix(8)), limit: 32, newestFirst: true) : []
+            ? try store.messageHits(recentQuery, chatIDs: Array((context.messageChatIDs ?? []).prefix(8)), limit: 32, newestFirst: true) : []
         if plan.hasActiveText {
             recentHits += try store.messageHits(lexical.phraseQuery, chatIDs: nil, limit: 32, newestFirst: true)
         }
@@ -252,6 +277,8 @@ public struct Recall: Sendable {
         }
         add(textHits.map(\.id), weight: settings.textWeight)
         add(imageHits.map(\.id), weight: settings.imageWeight)
+        add(contextualTextHits.map(\.id), weight: settings.textWeight * 0.35)
+        add(contextualImageHits.map(\.id), weight: settings.imageWeight * 0.35)
         add(fullTextHits.map(\.unitID), weight: settings.fullTextWeight)
         add(scopedHits.map(\.unitID), weight: settings.fullTextWeight)
         add(recentHits.map(\.unitID), weight: settings.fullTextWeight)
@@ -355,9 +382,18 @@ public struct Recall: Sendable {
         var admittedIDs = Set<Int64>()
         let discoveryVectors = ranksPassages ? try storedVectors(for: distinct.map(\.unit.id)) : [:]
         var redundancy: [Int64: Double] = [:]
-        func admit(_ results: [Suggestion], limit: Int) throws {
+        func recordAdmitted(_ next: Suggestion) {
+            admittedIDs.insert(next.id)
+            shortlist.append(next)
+            if let selected = discoveryVectors[next.unit.id] {
+                for (id, vector) in discoveryVectors {
+                    redundancy[id] = max(redundancy[id] ?? 0, Double(VectorMath.dot(selected, vector)))
+                }
+            }
+        }
+        func admit(_ results: [Suggestion], limit: Int, capacity: Int = PassageSelector.maximumCandidates) throws {
             let top = max(results.first?.score ?? 1, .leastNormalMagnitude)
-            for _ in 0..<limit where shortlist.count < PassageSelector.maximumCandidates {
+            for _ in 0..<limit where shortlist.count < capacity {
                 try Task.checkCancellation()
                 let next = results.filter { !admittedIDs.contains($0.id) }.max { a, b in
                     func value(_ candidate: Suggestion) -> Double {
@@ -368,20 +404,24 @@ public struct Recall: Sendable {
                     return left == right ? a.id > b.id : left < right
                 }
                 guard let next else { break }
-                admittedIDs.insert(next.id)
-                shortlist.append(next)
-                if let selected = discoveryVectors[next.unit.id] {
-                    for (id, vector) in discoveryVectors {
-                        redundancy[id] = max(redundancy[id] ?? 0, Double(VectorMath.dot(selected, vector)))
-                    }
-                }
+                recordAdmitted(next)
             }
         }
         let chats = Set(context.messageChatIDs ?? [])
+        var contextualScoreByItem: [Int64: Double] = [:]
+        for hit in contextualTextHits + contextualImageHits {
+            if let itemID = units[hit.id]?.itemID {
+                contextualScoreByItem[itemID] = max(contextualScoreByItem[itemID] ?? -1, Double(hit.score))
+            }
+        }
         if plan.hasActiveText {
+            // Reserve up to 4 shortlist seats for the contextual route so a full primary/scoped
+            // shortlist cannot starve the strongest contextual matches of a generic draft.
+            let contextualReserve = contextualScoreByItem.isEmpty ? 0 : 4
+            let primaryCapacity = max(8, PassageSelector.maximumCandidates - contextualReserve)
             // The open conversation gets its own route rather than a score multiplier, and
             // global coverage comes first.
-            try admit(distinct, limit: 8)
+            try admit(distinct, limit: 8, capacity: primaryCapacity)
             if ranksPassages {
                 // Aggregate topic similarity can bury the only match for a specific
                 // clue. Give each of the rarest query terms bounded representation.
@@ -394,13 +434,29 @@ public struct Recall: Sendable {
                 }.prefix(8)
                 for clue in clues {
                     let represented = shortlist.filter { tokens[$0.id]?.contains(clue) == true }.count
-                    try admit(distinct.filter { tokens[$0.id]?.contains(clue) == true }, limit: max(0, 2 - represented))
+                    try admit(distinct.filter { tokens[$0.id]?.contains(clue) == true }, limit: max(0, 2 - represented), capacity: primaryCapacity)
                 }
             }
             let recentIDs = Set(recentHits.compactMap { units[$0.unitID]?.itemID })
-            try admit(distinct.filter { recentIDs.contains($0.id) }, limit: 8)
-            try admit(distinct.filter { chats.contains($0.item.message?.chatID ?? -1) }, limit: 8)
-            try admit(distinct.filter { connections[$0.unit.id] != nil }, limit: 8)
+            try admit(distinct.filter { recentIDs.contains($0.id) }, limit: 8, capacity: primaryCapacity)
+            try admit(distinct.filter { chats.contains($0.item.message?.chatID ?? -1) }, limit: 8, capacity: primaryCapacity)
+            try admit(distinct.filter { connections[$0.unit.id] != nil }, limit: 8, capacity: primaryCapacity)
+            if !contextualScoreByItem.isEmpty {
+                // Admit directly in contextual similarity order (not primary-draft score order)
+                // so a generic draft cannot discard its strongest contextual candidate before passage refinement.
+                let contextualRanked = distinct
+                    .filter { contextualScoreByItem[$0.id] != nil }
+                    .sorted {
+                        let l = contextualScoreByItem[$0.id] ?? -1, r = contextualScoreByItem[$1.id] ?? -1
+                        return l == r ? $0.id < $1.id : l > r
+                    }
+                var added = 0
+                for candidate in contextualRanked where !admittedIDs.contains(candidate.id)
+                    && added < contextualReserve && shortlist.count < PassageSelector.maximumCandidates {
+                    recordAdmitted(candidate)
+                    added += 1
+                }
+            }
         }
         try admit(distinct, limit: PassageSelector.maximumCandidates - shortlist.count)
         // Bound source reads and inference, then collapse identical evidence. Related results
@@ -433,7 +489,16 @@ public struct Recall: Sendable {
         // gives the model nothing to read, so it stays undecided.
         var unanswered: Double?
         if let decider, hasText, !ordered.isEmpty {
-            let pool = try diversePool(ordered, count: DecisionFraming.candidates, openConversations: chats)
+            let contextualTop = contextualScoreByItem.isEmpty ? [] : ordered
+                .filter { contextualScoreByItem[$0.id] != nil }
+                .sorted {
+                    let l = contextualScoreByItem[$0.id] ?? -1, r = contextualScoreByItem[$1.id] ?? -1
+                    return l == r ? $0.id < $1.id : l > r
+                }
+                .prefix(3)
+                .map(\.id)
+            let pool = try diversePool(ordered, count: DecisionFraming.candidates, openConversations: chats,
+                                       reservedContextualIDs: contextualTop)
             let decisionStarted = ContinuousClock.now
             do {
                 let decision = DecisionFraming.request(textContext, plan: plan, query: query, candidates: pool,
@@ -498,7 +563,8 @@ public struct Recall: Sendable {
     /// first and the rest by maximal marginal relevance, so a run of near-identical passages (a
     /// year of receipts) takes one slot, not all of them, and every distinct kind of evidence
     /// retrieval found gets read.
-    func diversePool(_ ranked: [Suggestion], count: Int, openConversations: Set<Int64> = []) throws -> [Suggestion] {
+    func diversePool(_ ranked: [Suggestion], count: Int, openConversations: Set<Int64> = [],
+                     reservedContextualIDs: [Int64] = []) throws -> [Suggestion] {
         var kept: [String: Int] = [:]
         var unique: [Suggestion] = []
         for result in ranked {
@@ -517,8 +583,33 @@ public struct Recall: Sendable {
         let passageVectors = passages.vectors(for: ranked)
         let vectors = ranked.map { passageVectors[$0.id] ?? stored[$0.unit.id] }
         let top = max(ranked.first?.score ?? 1, .leastNormalMagnitude)
+        // Reserve up to 3 trailing seats for the strongest contextual hits of an observed draft
+        // so generic replies ("let me double check what we agreed on") still reach the decider.
+        let contextualSeats = reservedContextualIDs.compactMap { id in ranked.firstIndex { $0.id == id } }
+        let mmrTarget = max(1, count - min(contextualSeats.count, 3))
         var chosen: [Int] = []
         var nearest = [Double](repeating: 0, count: ranked.count)
+        func selectIndex(_ index: Int) {
+            chosen.append(index)
+            guard let selected = vectors[index] else { return }
+            for i in ranked.indices {
+                if let vector = vectors[i], vector.count == selected.count {
+                    nearest[i] = max(nearest[i], Double(VectorMath.dot(selected, vector)))
+                }
+            }
+        }
+        while chosen.count < mmrTarget {
+            var best: (index: Int, value: Double)?
+            for index in ranked.indices where !chosen.contains(index) {
+                let value = 0.5 * ranked[index].score / top - 0.5 * nearest[index]
+                if best == nil || value > best!.value { best = (index, value) }
+            }
+            guard let best else { break }
+            selectIndex(best.index)
+        }
+        for index in contextualSeats where chosen.count < count && !chosen.contains(index) {
+            selectIndex(index)
+        }
         while chosen.count < count {
             var best: (index: Int, value: Double)?
             for index in ranked.indices where !chosen.contains(index) {
@@ -526,13 +617,7 @@ public struct Recall: Sendable {
                 if best == nil || value > best!.value { best = (index, value) }
             }
             guard let best else { break }
-            chosen.append(best.index)
-            guard let selected = vectors[best.index] else { continue }
-            for index in ranked.indices {
-                if let vector = vectors[index], vector.count == selected.count {
-                    nearest[index] = max(nearest[index], Double(VectorMath.dot(selected, vector)))
-                }
-            }
+            selectIndex(best.index)
         }
         return chosen.map { ranked[$0] }
     }

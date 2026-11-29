@@ -1,5 +1,6 @@
 import Foundation
 import NaturalLanguage
+import Synchronization
 
 /// What the context asks for, when it asks for a specific value: "What was the wifi password
 /// again?" asks for a password (and mentions wifi); "When were the brakes last looked at?"
@@ -154,7 +155,10 @@ public struct MatchedLine: Sendable, Codable, Hashable {
         static let email = try! NSRegularExpression(pattern: #"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}"#)
         static let money = try! NSRegularExpression(pattern: #"[$€£¥]\s?\d[\d,]*(?:\.\d{1,2})?|\b\d[\d,]*(?:\.\d{2})?\s?(?:USD|EUR|GBP|CAD|dollars)\b"#)
         static let number = try! NSRegularExpression(pattern: #"(?<![\p{L}\p{N}])[\p{L}\p{N}#][\p{L}\p{N}#.,/-]*\p{N}[\p{L}\p{N}#.,/-]*(?<![.,/-])"#)
-        static let detector = try? NSDataDetector(types: NSTextCheckingResult.CheckingType([.date, .phoneNumber, .address]).rawValue)
+        // NSDataDetector is not documented as thread-safe for concurrent matches(in:range:).
+        static let detector = Mutex<NSDataDetector?>(
+            try? NSDataDetector(types: NSTextCheckingResult.CheckingType([.date, .phoneNumber, .address]).rawValue)
+        )
     }
 
     /// The line of `text` that best answers `question`, or nil if none does. A line answers if
@@ -163,9 +167,9 @@ public struct MatchedLine: Sendable, Codable, Hashable {
     /// `terms` (the context's names and rare words) break ties.
     public static func find(in text: String, for question: Question, terms: [String] = []) -> MatchedLine? {
         let lines = Self.lines(text)
-        let detector = question.kinds.isDisjoint(with: [.date, .phone, .address]) ? nil : Patterns.detector
+        let needsDetector = !question.kinds.isDisjoint(with: [.date, .phone, .address])
         let terms = terms.map { $0.lowercased() }.filter { $0.count >= 3 }
-        let candidates = lines.map { evaluate($0, question: question, terms: terms, detector: detector) }
+        let candidates = lines.map { evaluate($0, question: question, terms: terms, useDetector: needsDetector) }
         var best: Int?
         for (index, candidate) in candidates.enumerated() {
             guard let candidate, candidate.qualifies else { continue }
@@ -252,7 +256,7 @@ public struct MatchedLine: Sendable, Codable, Hashable {
         var overlap: Int
     }
 
-    static func evaluate(_ line: String, question: Question, terms: [String], detector: NSDataDetector?) -> Candidate? {
+    static func evaluate(_ line: String, question: Question, terms: [String], useDetector: Bool) -> Candidate? {
         var score = 0.0
         var qualifies = false
 
@@ -261,7 +265,7 @@ public struct MatchedLine: Sendable, Codable, Hashable {
         var specific: [Range<String.Index>] = []
         var numbers: [Range<String.Index>] = []
         for kind in question.kinds {
-            let found = ranges(of: kind, in: line, detector: detector)
+            let found = ranges(of: kind, in: line, useDetector: useDetector)
             if kind == .number { numbers += found } else { specific += found }
         }
         if !specific.isEmpty {
@@ -335,13 +339,16 @@ public struct MatchedLine: Sendable, Codable, Hashable {
         }
     }
 
-    static func ranges(of kind: Question.Kind, in line: String, detector: NSDataDetector?) -> [Range<String.Index>] {
+    static func ranges(of kind: Question.Kind, in line: String, useDetector: Bool) -> [Range<String.Index>] {
         let whole = NSRange(line.startIndex..., in: line)
         func matching(_ regex: NSRegularExpression) -> [Range<String.Index>] {
             return regex.matches(in: line, range: whole).compactMap { Range($0.range, in: line) }
         }
         func detected(_ type: NSTextCheckingResult.CheckingType) -> [Range<String.Index>] {
-            (detector?.matches(in: line, range: whole) ?? []).filter { $0.resultType == type }.compactMap { Range($0.range, in: line) }
+            guard useDetector else { return [] }
+            return Patterns.detector.withLock { detector in
+                (detector?.matches(in: line, range: whole) ?? []).filter { $0.resultType == type }.compactMap { Range($0.range, in: line) }
+            }
         }
         switch kind {
         case .date: return detected(.date)

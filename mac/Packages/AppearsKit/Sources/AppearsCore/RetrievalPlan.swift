@@ -6,6 +6,8 @@ struct RetrievalPlan {
     let primary: ContextSnapshot
     let surrounding: ContextSnapshot?
     let hasActiveText: Bool
+    /// True when the active text came from an explicit selection rather than an observed draft.
+    let isSelection: Bool
 
     init(_ context: ContextSnapshot) {
         let selection = QueryBuilder.clean(context.selection)
@@ -13,6 +15,7 @@ struct RetrievalPlan {
         // A selection is explicit intent, including a short name or identifier.
         // The minimum length applies only to an automatically observed draft.
         let active = selection.isEmpty ? draft : selection
+        isSelection = !selection.isEmpty
         hasActiveText = !selection.isEmpty || draft.count >= 12 || (context.origin == .text && !draft.isEmpty)
         if hasActiveText {
             primary = ContextSnapshot(appName: context.appName, selection: active, origin: context.origin)
@@ -29,17 +32,33 @@ struct RetrievalPlan {
 /// length or corpus-frequency threshold can erase an explicitly supplied qualifier.
 struct LexicalTerms {
     let terms: [String]
+    let counts: [String: Int]
     let weights: [String: Double]
 
     init(_ text: String, store: IndexStore) throws {
         terms = Array(Self.tokens(text).filter { !Self.filler.contains($0) }.prefix(32))
         let frequencies = try store.documentFrequencies(terms)
+        counts = frequencies.counts
         weights = Dictionary(uniqueKeysWithValues: terms.map {
             ($0, log(2 + Double(frequencies.total + 1) / Double((frequencies.counts[$0] ?? 0) + 1)))
         })
     }
 
     var fullText: String { terms.map { "\"\($0)\"" }.joined(separator: " OR ") }
+
+    /// The highest-IDF non-conversational terms that actually occur in the index, for
+    /// recency-ordered message lookups. Excludes absent (df == 0) terms so unmatched words
+    /// cannot fill all 6 slots and starve usable terms in the open conversation.
+    var topIDFQuery: String {
+        let indexed = terms.filter { (counts[$0] ?? 0) > 0 }
+        let specific = indexed.filter { !Self.recentQueryStopwords.contains($0) }
+        let pool = specific.isEmpty ? indexed : specific
+        let top = pool.sorted { a, b in
+            let left = weights[a] ?? 0, right = weights[b] ?? 0
+            return left == right ? a < b : left > right
+        }.prefix(6)
+        return top.map { "\"\($0)\"" }.joined(separator: " OR ")
+    }
 
     /// Preserve word order even when the platform's entity tagger misses a lowercase
     /// place or project name. Phrases discover candidates; they never assert an identity.
@@ -73,6 +92,16 @@ struct LexicalTerms {
         "what", "which", "who", "when", "where", "how", "can", "could", "would", "please",
         "s", "t", "m", "ve", "re", "ll", "d",
         "much", "many", "any", "there", "this", "that", "from", "about", "anything",
+    ]
+
+    /// High-frequency conversational words excluded only from newest-first message queries,
+    /// where SQLite sorts by recency instead of BM25 relevance.
+    static let recentQueryStopwords: Set<String> = [
+        "just", "like", "so", "get", "got", "back", "time", "yeah", "sure", "ok", "okay",
+        "well", "really", "think", "know", "going", "still", "pretty", "even", "not", "yes",
+        "no", "hey", "hi", "thanks", "thank", "let", "make", "see", "say", "said", "one", "two",
+        "also", "want", "need", "good", "now", "here", "then", "too", "very", "more", "some",
+        "all", "out", "up", "but", "if", "will", "should", "again", "yet", "already",
     ]
 }
 
