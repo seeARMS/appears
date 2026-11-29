@@ -24,6 +24,8 @@ public final class GemmaTokenizer: Sendable {
     /// The merged token ID for each rank, to check a queued merge still applies.
     private let mergedIDs: [Int32]
     private let addedTokens: [String]
+    /// First UTF-8 byte of each added token, so ordinary text with none of them skips the scan.
+    private let addedFirstBytes: Set<UInt8>
     public let bos: Int
     public let eos: Int
 
@@ -100,6 +102,7 @@ public final class GemmaTokenizer: Sendable {
             return (text, id)
         }
         addedTokens = contents.map(\.0)
+        addedFirstBytes = Set(addedTokens.compactMap { $0.utf8.first })
         guard let bos = contents.first(where: { $0.0 == "<bos>" })?.1, let eos = contents.first(where: { $0.0 == "<eos>" })?.1
         else { throw LoadError.unsupported("no <bos> or <eos>") }
         self.bos = bos
@@ -108,9 +111,11 @@ public final class GemmaTokenizer: Sendable {
 
     /// Token IDs with `<bos>` and `<eos>`, or nil if the text contains an added token.
     public func encode(_ text: String) -> [Int]? {
-        for token in addedTokens where text.contains(token) {
-            // `contains` is canonical too, which can only cause a needless fallback.
-            return nil
+        if !addedFirstBytes.isEmpty, text.utf8.contains(where: { addedFirstBytes.contains($0) }) {
+            for token in addedTokens where text.contains(token) {
+                // `contains` is canonical too, which can only cause a needless fallback.
+                return nil
+            }
         }
 
         // Symbols as a linked list over an array: token ID, and the previous and next live
@@ -262,7 +267,10 @@ enum RawJSON: Equatable {
         var offset = 0
 
         mutating func skipSpace() {
-            while offset < bytes.count, [0x20, 0x0A, 0x0D, 0x09].contains(bytes[offset]) { offset += 1 }
+            while offset < bytes.count {
+                let b = bytes[offset]
+                if b == 0x20 || b == 0x0A || b == 0x0D || b == 0x09 { offset += 1 } else { break }
+            }
         }
 
         mutating func expect(_ byte: UInt8) throws {

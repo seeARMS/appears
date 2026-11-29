@@ -15,6 +15,14 @@ public enum NotesReader {
         public let modified: Date
     }
 
+    public struct NoteMetadata: Sendable, Hashable {
+        public let identifier: String
+        public let title: String
+        public let created: Date
+        public let modified: Date
+        public let dataLength: Int
+    }
+
     public static var databaseURL: URL {
         URL(filePath: FileScanner.realHome)
             .appending(path: "Library/Group Containers/group.com.apple.notes/NoteStore.sqlite")
@@ -26,24 +34,90 @@ public enum NotesReader {
             && (try? FileHandle(forReadingFrom: databaseURL).close()) != nil
     }
 
-    public static func read(from url: URL = databaseURL) throws -> [Note] {
+    private static func openQueue(at url: URL) throws -> DatabaseQueue {
         var config = Configuration()
         config.readonly = true
         config.label = "NoteStore"
-        let queue = try DatabaseQueue(path: url.path, configuration: config)
+        config.busyMode = .timeout(5)
+        return try DatabaseQueue(path: url.path, configuration: config)
+    }
+
+    private static func schemaColumns(_ db: Database) throws -> (title: String, modified: String, created: String, locked: String, deleted: String)? {
+        let columns = Set(try db.columns(in: "ZICCLOUDSYNCINGOBJECT").map(\.name))
+        func first(_ names: [String]) -> String? { names.first(where: columns.contains) }
+        guard let title = first(["ZTITLE1", "ZTITLE"]) else { return nil }
+        let modified = first(["ZMODIFICATIONDATE1", "ZMODIFICATIONDATE"]) ?? "NULL"
+        let created = first(["ZCREATIONDATE3", "ZCREATIONDATE1", "ZCREATIONDATE"]) ?? "NULL"
+        let locked = first(["ZISPASSWORDPROTECTED"]).map { "AND COALESCE(n.\($0), 0) = 0" } ?? ""
+        let deleted = first(["ZMARKEDFORDELETION"]).map { "AND COALESCE(n.\($0), 0) = 0" } ?? ""
+        return (title, modified, created, locked, deleted)
+    }
+
+    /// Lightweight metadata scan without loading or gunzipping note blobs.
+    public static func readMetadata(from url: URL = databaseURL) throws -> [NoteMetadata] {
+        let queue = try openQueue(at: url)
         return try queue.read { db in
-            let columns = Set(try db.columns(in: "ZICCLOUDSYNCINGOBJECT").map(\.name))
-            func first(_ names: [String]) -> String? { names.first(where: columns.contains) }
-            guard let title = first(["ZTITLE1", "ZTITLE"]) else { return [] }
-            let modified = first(["ZMODIFICATIONDATE1", "ZMODIFICATIONDATE"]) ?? "NULL"
-            let created = first(["ZCREATIONDATE3", "ZCREATIONDATE1", "ZCREATIONDATE"]) ?? "NULL"
-            let locked = first(["ZISPASSWORDPROTECTED"]).map { "AND COALESCE(n.\($0), 0) = 0" } ?? ""
-            let deleted = first(["ZMARKEDFORDELETION"]).map { "AND COALESCE(n.\($0), 0) = 0" } ?? ""
+            guard let s = try schemaColumns(db) else { return [] }
             let rows = try Row.fetchAll(db, sql: """
-                SELECT n.ZIDENTIFIER AS identifier, n.\(title) AS title, n.\(modified) AS modified,
-                       n.\(created) AS created, d.ZDATA AS data
+                SELECT n.ZIDENTIFIER AS identifier, n.\(s.title) AS title, n.\(s.modified) AS modified,
+                       n.\(s.created) AS created, length(d.ZDATA) AS data_length
                 FROM ZICCLOUDSYNCINGOBJECT n JOIN ZICNOTEDATA d ON d.ZNOTE = n.Z_PK
-                WHERE n.\(title) IS NOT NULL AND d.ZDATA IS NOT NULL \(locked) \(deleted)
+                WHERE n.\(s.title) IS NOT NULL AND d.ZDATA IS NOT NULL \(s.locked) \(s.deleted)
+                """)
+            let reference = Date(timeIntervalSinceReferenceDate: 0)
+            return rows.compactMap { row -> NoteMetadata? in
+                guard let identifier = row["identifier"] as String? else { return nil }
+                return NoteMetadata(
+                    identifier: identifier,
+                    title: row["title"] ?? "Untitled",
+                    created: (row["created"] as Double?).map { Date(timeIntervalSinceReferenceDate: $0) } ?? reference,
+                    modified: (row["modified"] as Double?).map { Date(timeIntervalSinceReferenceDate: $0) } ?? reference,
+                    dataLength: row["data_length"] ?? 0
+                )
+            }
+        }
+    }
+
+    /// Reads and decompresses only the requested note identifiers.
+    public static func read(identifiers: Set<String>, from url: URL = databaseURL) throws -> [Note] {
+        guard !identifiers.isEmpty else { return [] }
+        let queue = try openQueue(at: url)
+        return try queue.read { db in
+            guard let s = try schemaColumns(db) else { return [] }
+            let reference = Date(timeIntervalSinceReferenceDate: 0)
+            var notes: [Note] = []
+            for chunk in Array(identifiers).chunked(400) {
+                let marks = Array(repeating: "?", count: chunk.count).joined(separator: ",")
+                let rows = try Row.fetchAll(db, sql: """
+                    SELECT n.ZIDENTIFIER AS identifier, n.\(s.title) AS title, n.\(s.modified) AS modified,
+                           n.\(s.created) AS created, d.ZDATA AS data
+                    FROM ZICCLOUDSYNCINGOBJECT n JOIN ZICNOTEDATA d ON d.ZNOTE = n.Z_PK
+                    WHERE n.ZIDENTIFIER IN (\(marks))
+                      AND n.\(s.title) IS NOT NULL AND d.ZDATA IS NOT NULL \(s.locked) \(s.deleted)
+                    """, arguments: StatementArguments(Array(chunk)))
+                for row in rows {
+                    guard let identifier = row["identifier"] as String?, let data = row["data"] as Data?,
+                          let text = noteText(data) else { continue }
+                    notes.append(Note(
+                        identifier: identifier, title: row["title"] ?? "Untitled", text: text,
+                        created: (row["created"] as Double?).map { Date(timeIntervalSinceReferenceDate: $0) } ?? reference,
+                        modified: (row["modified"] as Double?).map { Date(timeIntervalSinceReferenceDate: $0) } ?? reference
+                    ))
+                }
+            }
+            return notes
+        }
+    }
+
+    public static func read(from url: URL = databaseURL) throws -> [Note] {
+        let queue = try openQueue(at: url)
+        return try queue.read { db in
+            guard let s = try schemaColumns(db) else { return [] }
+            let rows = try Row.fetchAll(db, sql: """
+                SELECT n.ZIDENTIFIER AS identifier, n.\(s.title) AS title, n.\(s.modified) AS modified,
+                       n.\(s.created) AS created, d.ZDATA AS data
+                FROM ZICCLOUDSYNCINGOBJECT n JOIN ZICNOTEDATA d ON d.ZNOTE = n.Z_PK
+                WHERE n.\(s.title) IS NOT NULL AND d.ZDATA IS NOT NULL \(s.locked) \(s.deleted)
                 """)
             return rows.compactMap { row -> Note? in
                 guard let identifier = row["identifier"] as String?, let data = row["data"] as Data?,

@@ -85,15 +85,29 @@ public enum Extractor {
 
     // MARK: - Text
 
+    /// Plain text / HTML read cap: 12 chunks × 1,600 chars is ~19.2 KB, so reading at most
+    /// 128 KB covers tag-heavy HTML while avoiding regex passes across 2 MB files only to drop 99%.
+    private static let maxTextReadBytes = 128 << 10
+
+    private static func readBoundedData(_ url: URL, limit: Int = maxTextReadBytes) -> Data? {
+        guard let handle = try? FileHandle(forReadingFrom: url) else { return nil }
+        defer { try? handle.close() }
+        return try? handle.read(upToCount: limit)
+    }
+
     static func readText(_ url: URL) -> String? {
         let ext = url.pathExtension.lowercased()
         switch ext {
         case "txt", "md", "markdown":
-            if let text = try? String(contentsOf: url, encoding: .utf8) { return text }
+            guard let data = readBoundedData(url) else { return nil }
+            if let text = String(data: data, encoding: .utf8) { return text }
             var encoding = String.Encoding.utf8
-            return try? String(contentsOf: url, usedEncoding: &encoding)
+            if let text = try? String(contentsOf: url, usedEncoding: &encoding) {
+                return String(text.prefix(maxTextReadBytes))
+            }
+            return String(decoding: data, as: UTF8.self)
         case "html", "htm":
-            guard let data = try? Data(contentsOf: url) else { return nil }
+            guard let data = readBoundedData(url) else { return nil }
             return stripHTML(String(decoding: data, as: UTF8.self))
         case "rtf":
             return try? NSAttributedString(url: url, options: [.documentType: NSAttributedString.DocumentType.rtf], documentAttributes: nil).string
@@ -165,9 +179,10 @@ public enum Extractor {
     // MARK: - PDF
 
     static func extractPDF(_ url: URL, item: Item) async -> Extraction? {
-        guard let document = PDFDocument(url: url), !document.isLocked else { return nil }
+        guard !Task.isCancelled, let document = PDFDocument(url: url), !document.isLocked else { return nil }
         var extraction = Extraction()
         for index in 0..<min(document.pageCount, maxPages) {
+            if Task.isCancelled { return nil }
             guard let page = document.page(at: index) else { continue }
             let text = (page.string ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
             let number = index + 1
@@ -176,6 +191,7 @@ public enum Extractor {
             } else if let image = render(page) {
                 // A scan, or a page that's mostly a picture.
                 let ocr = await recognizeText(in: image)
+                if Task.isCancelled { return nil }
                 extraction.images.append((.page(number), image, ocr.isEmpty ? text : ocr))
                 if ocr.count >= 80 { extraction.texts.append((.page(number), ocr)) }
             }

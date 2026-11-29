@@ -41,16 +41,43 @@ public struct PassageEvidence: Sendable, Codable, Hashable {
 /// and document vectors only, in memory, with a fixed bound; never queries or screens.
 final class PassageSelector: Sendable {
     static let maximumCandidates = 48
-    private let cache = Mutex<[EmbeddingDocument: [Float]]>([:])
+    private struct CacheState {
+        var vectors: [EmbeddingDocument: [Float]] = [:]
+        var touched: [EmbeddingDocument: UInt64] = [:]
+        var clock: UInt64 = 0
+
+        mutating func get(_ doc: EmbeddingDocument) -> [Float]? {
+            guard let vector = vectors[doc] else { return nil }
+            clock &+= 1
+            touched[doc] = clock
+            return vector
+        }
+
+        mutating func insert(_ entries: [EmbeddingDocument: [Float]], limit: Int = 512) {
+            for (doc, vector) in entries {
+                clock &+= 1
+                vectors[doc] = vector
+                touched[doc] = clock
+            }
+            guard vectors.count > limit else { return }
+            let removeCount = vectors.count - (limit * 3 / 4)
+            let oldest = touched.sorted { $0.value < $1.value }.prefix(removeCount)
+            for (doc, _) in oldest {
+                vectors.removeValue(forKey: doc)
+                touched.removeValue(forKey: doc)
+            }
+        }
+    }
+    private let cache = Mutex(CacheState())
     // Reserve beginning, end and middle for every coarse candidate before adding
     // finer subdivisions. Keep this bound tied to Recall's candidate limit.
     private let maximumDocuments = PassageSelector.maximumCandidates * 3
 
     func vectors(for suggestions: [Suggestion]) -> [Int64: [Float]] {
-        cache.withLock { values in
+        cache.withLock { state in
             Dictionary(uniqueKeysWithValues: suggestions.compactMap { result in
                 guard let evidence = result.evidence,
-                      let vector = values[EmbeddingDocument(title: result.item.title, text: evidence.text)] else { return nil }
+                      let vector = state.vectors[EmbeddingDocument(title: result.item.title, text: evidence.text)] else { return nil }
                 return (result.id, vector)
             })
         }
@@ -66,9 +93,9 @@ final class PassageSelector: Sendable {
 
     func select(_ candidates: [Suggestion], query: [Float], embedder: any Embedder,
                 store: IndexStore, messages: MessagesReader?, excluded: Set<Int64>,
-                question: Question?, terms: [String], lexical: LexicalTerms? = nil,
+                neverShown: Set<Int64>? = nil, question: Question?, terms: [String], lexical: LexicalTerms? = nil,
                 connections: [Int64: [Int64]] = [:]) async throws -> [Suggestion] {
-        let forbidden = try store.neverShown().union(excluded)
+        let forbidden = try (neverShown ?? store.neverShown()).union(excluded)
         func usesImageEvidence(_ result: Suggestion) -> Bool {
             // Messages photos have their own OCR at .whole; only .chunk(0) is the
             // inherited conversation context appended by MessagesReader.extraction.
@@ -88,6 +115,19 @@ final class PassageSelector: Sendable {
         }
         var live: [Int64: [Passage]] = [:]
         if let contexts {
+            // Batch-load all referenced thread items & text units in one query (without reading vector BLOBs).
+            var threadPaths: [String] = []
+            for anchor in anchors {
+                guard let reference = anchor.item.message, let context = contexts[reference.rowID],
+                      context.message.guid == reference.guid, context.message.chatID == reference.chatID,
+                      context.message.isSearchable else { continue }
+                for message in context.thread where message.isSearchable && message.chatID == reference.chatID
+                    && abs(message.date.timeIntervalSince(context.message.date)) <= 30 * 60
+                    && message.text?.isEmpty == false {
+                    threadPaths.append(MessagesReader.path(message.rowID))
+                }
+            }
+            let threadUnits = try store.textUnits(paths: threadPaths)
             for anchor in anchors {
                 guard let reference = anchor.item.message, let context = contexts[reference.rowID],
                       context.message.guid == reference.guid, context.message.chatID == reference.chatID,
@@ -97,11 +137,10 @@ final class PassageSelector: Sendable {
                 for message in context.thread where message.isSearchable && message.chatID == reference.chatID
                     && abs(message.date.timeIntervalSince(context.message.date)) <= 30 * 60 {
                     guard let text = message.text, !text.isEmpty,
-                          let item = try store.item(path: MessagesReader.path(message.rowID)),
-                          item.message?.guid == message.guid, item.message?.chatID == message.chatID,
-                          !forbidden.contains(item.id),
-                          let unit = try store.units(itemID: item.id).first(where: { $0.unit.kind == .text })?.unit else { continue }
-                    let spans = Self.passages(text, item: item, unit: unit, message: item.message,
+                          let entry = threadUnits[MessagesReader.path(message.rowID)],
+                          entry.item.message?.guid == message.guid, entry.item.message?.chatID == message.chatID,
+                          !forbidden.contains(entry.item.id) else { continue }
+                    let spans = Self.passages(text, item: entry.item, unit: entry.unit, message: entry.item.message,
                                               modified: max(message.date, message.editedAt ?? .distantPast))
                     passages += spans
                     messagePassages.append(spans)
@@ -214,8 +253,8 @@ final class PassageSelector: Sendable {
         }
         let choices = possibleChoices.map { $0.filter { admitted.contains($0.document) } }
 
-        var vectors = cache.withLock { values in
-            Dictionary(uniqueKeysWithValues: documents.compactMap { document in values[document].map { (document, $0) } })
+        var vectors = cache.withLock { state in
+            Dictionary(uniqueKeysWithValues: documents.compactMap { document in state.get(document).map { (document, $0) } })
         }
         let missing = documents.filter { vectors[$0] == nil }
         for start in stride(from: 0, to: missing.count, by: 8) {
@@ -226,10 +265,7 @@ final class PassageSelector: Sendable {
             for (document, vector) in zip(batch, embedded) { vectors[document] = vector }
         }
         try Task.checkCancellation()
-        cache.withLock { values in
-            if values.count + vectors.count > 512 { values.removeAll(keepingCapacity: true) }
-            values.merge(vectors) { _, latest in latest }
-        }
+        cache.withLock { state in state.insert(vectors) }
 
         var results: [Suggestion] = []
         var photoOrigins: [Int: Item] = [:]

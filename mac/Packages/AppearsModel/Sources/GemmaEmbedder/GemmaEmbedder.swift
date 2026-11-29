@@ -45,8 +45,9 @@ public final class GemmaEmbedder: Embedder {
     /// 95% of the GPU's working set, about 36 GB on a 48 GB Mac. Each batch pads to a
     /// different length, so buffers rarely match and the cache only grows. A first index of
     /// a large history filled it, ran the Mac out of swap and stalled the app. 1 GB is plenty
-    /// to reuse buffers between batches of the same shape.
+    /// while indexing; when idle we clear the cache so unified memory stays lean.
     static let cacheLimit = 1 << 30
+    static let idleUnloadDelay: Duration = .seconds(60)
 
     public static func load(
         from folder: URL, dimension: Int = 768, imageTokens: Int = 280, fastTokenizer: Bool = true
@@ -54,8 +55,8 @@ public final class GemmaEmbedder: Embedder {
         Memory.cacheLimit = cacheLimit
         let encoder = try await TextEncoder(directory: folder)
         let tokenizer = fastTokenizer ? try GemmaTokenizer(contentsOf: folder.appending(path: "tokenizer.json")) : nil
-        // The vision tower loads on the first image and unloads after indexing (`unloadVision`),
-        // so the always-on engine keeps only the text encoder resident.
+        // The vision tower loads on the first image and unloads after indexing (`unloadVision`)
+        // or when idle, so the always-on engine keeps only the text encoder resident.
         let manifest = try? JSONDecoder().decode(
             Manifest.self, from: Data(contentsOf: folder.appending(path: "appears-model.json"))
         )
@@ -91,9 +92,10 @@ public final class GemmaEmbedder: Embedder {
     public func prepare(image: CGImage) throws -> PreparedImageEmbedding {
         let pixels = try ImageProcessor.prepare(Self.opaqueRGB(image), maxSoftTokens: imageTokens)
         return PreparedImageEmbedding {
-            if await self.visionState.markLoaded() {
+            try await self.visionState.ensureLoaded {
                 try await self.encoder.enableVision(directory: self.folder)
             }
+            defer { Task { await self.visionState.scheduleIdleCleanup(after: Self.idleUnloadDelay, embedder: self) } }
             return try await self.encoder.encodeImage(pixels, dimensions: self.dimension)
         }
     }
@@ -123,8 +125,14 @@ public final class GemmaEmbedder: Embedder {
 
     /// Frees the vision tower (about 400 MB). The next image loads it again.
     public func unloadVision() async {
-        guard await visionState.markUnloaded() else { return }
-        await encoder.disableVision()
+        await visionState.unload {
+            await encoder.disableVision()
+        }
+    }
+
+    /// Releases freed MLX GPU buffers after indexing or idle periods, even for text-only runs.
+    public func releaseIdleMemory() async {
+        Memory.clearCache()
     }
 
     /// The most GPU memory MLX has used since launch.
@@ -137,6 +145,7 @@ public final class GemmaEmbedder: Embedder {
         let length = rows.map(\.count).max() ?? 0
         let ids = rows.map { $0 + Array(repeating: 0, count: length - $0.count) }
         let mask = rows.map { Array(repeating: 1, count: $0.count) + Array(repeating: 0, count: length - $0.count) }
+        defer { Task { await self.visionState.scheduleIdleCleanup(after: Self.idleUnloadDelay, embedder: self) } }
         return try await encoder.encodeTokens(ids: ids, mask: mask, dimensions: dimension)
     }
 
@@ -168,13 +177,44 @@ public final class GemmaEmbedder: Embedder {
     }
 }
 
-/// Whether the vision tower is loaded.
+/// Tracks vision tower state safely (only marking loaded after loading succeeds) and
+/// schedules idle cleanup so `pictureVector()` and text queries don't pin GPU buffers forever.
 private actor VisionState {
     private var loaded = false
-    /// True if it wasn't loaded (the caller loads it).
-    func markLoaded() -> Bool { defer { loaded = true }; return !loaded }
-    /// True if it was loaded (the caller unloads it).
-    func markUnloaded() -> Bool { defer { loaded = false }; return loaded }
+    private var lastUse = ContinuousClock.now
+    private var cleanupTask: Task<Void, Never>?
+
+    func ensureLoaded(_ load: () async throws -> Void) async throws {
+        lastUse = .now
+        cleanupTask?.cancel()
+        guard !loaded else { return }
+        try await load()
+        loaded = true
+    }
+
+    func unload(_ disable: () async -> Void) async {
+        cleanupTask?.cancel()
+        cleanupTask = nil
+        guard loaded else { return }
+        loaded = false
+        await disable()
+    }
+
+    func scheduleIdleCleanup(after delay: Duration, embedder: GemmaEmbedder) {
+        lastUse = .now
+        cleanupTask?.cancel()
+        cleanupTask = Task { [weak embedder] in
+            try? await Task.sleep(for: delay)
+            guard !Task.isCancelled, let embedder else { return }
+            await self.cleanupIfIdle(after: delay, embedder: embedder)
+        }
+    }
+
+    private func cleanupIfIdle(after delay: Duration, embedder: GemmaEmbedder) async {
+        guard ContinuousClock.now - lastUse >= delay else { return }
+        await embedder.unloadVision()
+        await embedder.releaseIdleMemory()
+    }
 }
 
 extension GemmaEmbedder: UnloadsVision {}

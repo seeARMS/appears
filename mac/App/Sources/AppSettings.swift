@@ -22,7 +22,7 @@ enum MatchAlertStyle: String, CaseIterable {
 
     var caption: String {
         switch self {
-        case .motion: "The menu bar ring rotates while a match waits. Reduce Motion keeps it still."
+        case .motion: "The menu bar ring rotates briefly when a match arrives, then rests on a dot. Reduce Motion keeps it still."
         case .dot: "A still dot marks a waiting match in the menu bar."
         case .toast: "A brief, silent banner shows the match and its evidence. Click it to see related results."
         }

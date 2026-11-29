@@ -193,13 +193,14 @@ struct SuggestionsPane: View {
                         Titled("Alert style", caption: model.settings.matchAlertStyle.caption)
                     }
                     Picker(selection: $model.settings.dwell) {
-                        Text("1 second (default)").tag(1.0)
+                        Text("1 second").tag(1.0)
+                        Text("3 seconds (default)").tag(3.0)
                         Text("5 seconds").tag(5.0)
                         Text("15 seconds").tag(15.0)
                         Text("30 seconds").tag(30.0)
                         Text("1 minute").tag(60.0)
                     } label: {
-                        Titled("Wait before suggesting", caption: "After you switch to a window, document or conversation, Appears waits this long before checking for matches. While typing, it checks after a one-second pause.")
+                        Titled("Wait before suggesting", caption: "After you switch to a window, document or conversation, Appears waits this long before checking for matches. While typing, it checks after a two-second pause.")
                     }
                     LabeledContent("Suggest") {
                         HStack(spacing: 8) {

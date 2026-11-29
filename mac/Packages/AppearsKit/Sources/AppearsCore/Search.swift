@@ -13,9 +13,9 @@ public struct SearchRequest: Sendable, Codable {
     }
 }
 
-/// Searches the same text and image embeddings as recall, with exact-name matching too, and
-/// the same decision model judges the results. Queries and results are never journaled;
-/// source exclusions and "Never show this" still apply.
+/// Searches the same text and image embeddings as recall, with exact-name matching too.
+/// Typed search stays fast by skipping the 4B ambient decision model on keystrokes; queries and
+/// results are never journaled, and source exclusions and "Never show this" still apply.
 public struct Search: Sendable {
     public let recall: Recall
 

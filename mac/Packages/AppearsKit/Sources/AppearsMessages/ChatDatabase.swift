@@ -55,6 +55,58 @@ public struct ChatDatabase: Sendable {
         return try queue.read(body)
     }
 
+    /// A short-lived read-only session that caches `chat.db`'s schema across multiple queries
+    /// so batch scans don't reopen the database and re-run `PRAGMA table_info` every 500 rows.
+    public struct Session {
+        fileprivate let db: Database
+        fileprivate let schema: Schema
+
+        public func handles() throws -> [Int64: Handle] {
+            try ChatDatabase.handles(db)
+        }
+
+        public func chats() throws -> [Chat] {
+            try ChatDatabase.chats(db, schema: schema)
+        }
+
+        public func messages(after rowID: Int64, limit: Int) throws -> [Message] {
+            try ChatDatabase.fetchMessages(
+                db, where: "m.ROWID > ?", arguments: [rowID], order: "m.ROWID ASC", limit: limit, schema: schema
+            )
+        }
+
+        public func messages(editedAfter date: Date) throws -> [Message] {
+            let columns = ["date_edited", "date_retracted"].filter { schema.has($0, in: "message") }
+            guard !columns.isEmpty else { return [] }
+            return try ChatDatabase.fetchMessages(
+                db, where: columns.map { "m.\($0) > ?" }.joined(separator: " OR "),
+                arguments: StatementArguments(columns.map { _ in AppleDate.chatDBValue(from: date) }),
+                order: "m.ROWID ASC", limit: nil, schema: schema
+            )
+        }
+
+        /// Lightweight neighbour ROWID lookup using only `chat_message_join`, avoiding text,
+        /// `attributedBody`, and attachment decoding when we only need to mark neighbours pending.
+        public func messageRowIDs(inChat chatID: Int64, intervals: [(start: Date, end: Date)]) throws -> [Int64] {
+            var ids: [Int64] = []
+            for interval in intervals {
+                ids += try Int64.fetchAll(
+                    db,
+                    sql: "SELECT message_id FROM chat_message_join WHERE chat_id = ? AND message_date BETWEEN ? AND ?",
+                    arguments: [chatID, AppleDate.chatDBValue(from: interval.start), AppleDate.chatDBValue(from: interval.end)]
+                )
+            }
+            return ids
+        }
+    }
+
+    public func readSession<T>(_ body: (Session) throws -> T) throws -> T {
+        try read { db in
+            let session = Session(db: db, schema: try Schema(db))
+            return try body(session)
+        }
+    }
+
     // MARK: - Queries
 
     /// Every handle, keyed by ROWID.
@@ -64,33 +116,34 @@ public struct ChatDatabase: Sendable {
 
     /// Every chat with its participants.
     public func chats() throws -> [Chat] {
-        try read { db in
-            let handles = try Self.handles(db)
-            var members: [Int64: [Handle]] = [:]
-            for row in try Row.fetchAll(db, sql: "SELECT chat_id, handle_id FROM chat_handle_join") {
-                let chatID: Int64 = row["chat_id"]
-                let handleID: Int64 = row["handle_id"]
-                if let handle = handles[handleID] { members[chatID, default: []].append(handle) }
-            }
-            let schema = try Schema(db)
-            let sql = """
-                SELECT ROWID, guid, chat_identifier, \(schema.column("display_name", in: "chat", or: "NULL")),
-                       service_name, \(schema.column("style", in: "chat", or: "45"))
-                FROM chat
-                """
-            return try Row.fetchAll(db, sql: sql).map { row in
-                let rowID: Int64 = row["ROWID"]
-                let name: String? = row["display_name"]
-                return Chat(
-                    rowID: rowID,
-                    guid: row["guid"],
-                    identifier: row["chat_identifier"] ?? "",
-                    displayName: name?.isEmpty == false ? name : nil,
-                    service: row["service_name"],
-                    style: row["style"] ?? 45,
-                    participants: members[rowID] ?? []
-                )
-            }
+        try read { db in try Self.chats(db, schema: try Schema(db)) }
+    }
+
+    private static func chats(_ db: Database, schema: Schema) throws -> [Chat] {
+        let handles = try Self.handles(db)
+        var members: [Int64: [Handle]] = [:]
+        for row in try Row.fetchAll(db, sql: "SELECT chat_id, handle_id FROM chat_handle_join") {
+            let chatID: Int64 = row["chat_id"]
+            let handleID: Int64 = row["handle_id"]
+            if let handle = handles[handleID] { members[chatID, default: []].append(handle) }
+        }
+        let sql = """
+            SELECT ROWID, guid, chat_identifier, \(schema.column("display_name", in: "chat", or: "NULL")),
+                   service_name, \(schema.column("style", in: "chat", or: "45"))
+            FROM chat
+            """
+        return try Row.fetchAll(db, sql: sql).map { row in
+            let rowID: Int64 = row["ROWID"]
+            let name: String? = row["display_name"]
+            return Chat(
+                rowID: rowID,
+                guid: row["guid"],
+                identifier: row["chat_identifier"] ?? "",
+                displayName: name?.isEmpty == false ? name : nil,
+                service: row["service_name"],
+                style: row["style"] ?? 45,
+                participants: members[rowID] ?? []
+            )
         }
     }
 

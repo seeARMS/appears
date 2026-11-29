@@ -66,7 +66,13 @@ final class EngineClient: @unchecked Sendable {
     func status() async -> EngineStatus? { try? await call(.status, Empty(), as: EngineStatus.self) }
 
     func related(_ request: RecallRequest) async throws -> RecallResponse {
-        try await call(.related, request, as: RecallResponse.self)
+        try await withTaskCancellationHandler {
+            try await call(.related, request, as: RecallResponse.self)
+        } onCancel: {
+            guard let token = request.token else { return }
+            // Cancel stale ambient/pull work server-side so overlapping lookups can't pile up in the engine.
+            Task { await self.send(.cancelRelated, token) }
+        }
     }
 
     func search(_ request: SearchRequest) async throws -> RecallResponse {

@@ -20,6 +20,15 @@ final class ModelDownloadClient: @unchecked Sendable {
         }
     }
 
+    func close() {
+        let existing: NSXPCConnection? = lock.withLock {
+            let current = connection
+            connection = nil
+            return current
+        }
+        existing?.invalidate()
+    }
+
     func update(_ action: Action) async -> ModelDownloadStatus {
         do {
             let data: Data = try await withCheckedThrowingContinuation { continuation in
