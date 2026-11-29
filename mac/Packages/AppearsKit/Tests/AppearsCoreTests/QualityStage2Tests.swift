@@ -93,6 +93,44 @@ import Testing
         let neighbours = try store.messageNeighbours(of: anchor)
         #expect(neighbours.allSatisfy { $0.0.message?.chatID == 77 })
         #expect(neighbours.count == 5)
+
+        // Verify v8-chat-id migration backfills chat_id on a legacy pre-v8 database that lacked the column.
+        let legacyURL = folder.appending(path: "legacy.sqlite")
+        _ = try IndexStore(url: legacyURL)
+        let legacyQueue = try DatabaseQueue(path: legacyURL.path)
+        try legacyQueue.write { db in
+            try db.execute(sql: """
+                DROP INDEX IF EXISTS item_message_chat_created;
+                DROP INDEX IF EXISTS item_message_chat_modified;
+                ALTER TABLE item DROP COLUMN chat_id;
+                DELETE FROM grdb_migrations WHERE identifier = 'v8-chat-id';
+                """)
+            let refJSON = try JSONEncoder().encode(MessageReference(rowID: 99, guid: "legacy-guid", chatID: 4242, conversationURL: nil))
+            try db.execute(
+                sql: """
+                INSERT INTO item (source, path, kind, title, size, created, modified, metadata_only, signature, state, never_show, message)
+                VALUES ('messages', 'messages:99', 'message', 'Legacy Chat', 16, 1700000100, 1700000100, 0, 'legacy-sig', 1, 0, ?)
+                """,
+                arguments: [refJSON]
+            )
+            let itemID = db.lastInsertedRowID
+            try db.execute(
+                sql: "INSERT INTO unit (item_id, kind, locator, text, vector) VALUES (?, 0, 'whole', 'Legacy backfilled cedar notice', ?)",
+                arguments: [itemID, Data([0, 0, 0, 0])]
+            )
+            let unitID = db.lastInsertedRowID
+            try db.execute(
+                sql: "INSERT INTO unit_fts (rowid, text, title) VALUES (?, 'Legacy backfilled cedar notice', 'Legacy Chat')",
+                arguments: [unitID]
+            )
+        }
+        let migrated = try IndexStore(url: legacyURL)
+        let backfilledChatID: Int64? = try legacyQueue.read { db in
+            try Int64.fetchOne(db, sql: "SELECT chat_id FROM item WHERE path = 'messages:99'")
+        }
+        #expect(backfilledChatID == 4242)
+        let migratedHits = try migrated.messageHits("\"backfilled\"", chatIDs: [4242], limit: 5, newestFirst: true)
+        #expect(migratedHits.count == 1)
     }
 
     @Test func topIDFQueryExcludesConversationalFillersWhilePreservingPrimaryTerms() throws {
@@ -332,13 +370,17 @@ import Testing
         #expect(!full.contains("+14155550142"))
     }
 
-    @Test func contextFingerprintDetectsBottomScrollAndIncomingMessages() {
-        let prefix = String(repeating: "Older conversation history line. ", count: 25)
+    @Test func contextFingerprintDetectsMiddleAndBottomChanges() {
+        let head = String(repeating: "Header line. ", count: 35)
+        let tail = String(repeating: "Footer line. ", count: 35)
         let a = ContextSnapshot(bundleID: "com.apple.MobileSMS", windowTitle: "Sam",
-                                visibleText: prefix + "Incoming message one.")
-        let b = ContextSnapshot(bundleID: "com.apple.MobileSMS", windowTitle: "Sam",
-                                visibleText: prefix + "Incoming message two with wifi question.")
-        #expect(a.fingerprint(salt: "salt") != b.fingerprint(salt: "salt"))
+                                visibleText: head + "Middle one." + tail)
+        let midChanged = ContextSnapshot(bundleID: "com.apple.MobileSMS", windowTitle: "Sam",
+                                         visibleText: head + "Middle two." + tail)
+        let tailChanged = ContextSnapshot(bundleID: "com.apple.MobileSMS", windowTitle: "Sam",
+                                          visibleText: head + "Middle one." + tail + "New incoming message.")
+        #expect(a.fingerprint(salt: "salt") != midChanged.fingerprint(salt: "salt"))
+        #expect(a.fingerprint(salt: "salt") != tailChanged.fingerprint(salt: "salt"))
     }
 
     @Test func decisionFramingIncludesVisibleContextOnlyForRecallIntentAndLabelsOtherConversations() {
@@ -378,17 +420,34 @@ import Testing
         #expect(!selReq.record.contains("made it up to the cabin"))
     }
 
+    /// Semantic-only embedder where the contextual query (containing "ergonomic workstation")
+    /// maps to axis [0, 1, 0], the generic primary draft maps to [1, 0, 0], and the target doc
+    /// shares zero lexical tokens with the window title, visible text, or draft so FTS cannot rescue it.
+    private struct ContextualSemanticEmbedder: Embedder {
+        let modelID = "contextual-semantic-test"
+        let dimension = 3
+        let supportsImages = false
+        var supportsPassageRefinement: Bool { false }
+
+        func embed(queries: [String]) async throws -> [[Float]] {
+            queries.map { $0.contains("ergonomic workstation") ? [0, 1, 0] : [1, 0, 0] }
+        }
+        func embed(documents: [EmbeddingDocument]) async throws -> [[Float]] {
+            documents.map { $0.text.contains("FW-88310") ? [0, 1, 0] : [1, 0, 0] }
+        }
+        func embed(images: [CGImage]) async throws -> [[Float]] { [] }
+    }
+
     @Test func contextualDenseDiscoveryReachesDeciderForGenericDraft() async throws {
         let folder = try temporaryFolder()
         defer { try? FileManager.default.removeItem(at: folder) }
         let store = try IndexStore(url: folder.appending(path: "index.sqlite"))
-        let embedder = HashingEmbedder()
+        let embedder = ContextualSemanticEmbedder()
         let vectors = VectorIndex(dimension: embedder.dimension)
         let date = Date(timeIntervalSince1970: 1_700_000_000)
 
-        // Target document only shares topic with the window title/visible message, not the generic draft.
-        let targetText = "Fernway standing desk warranty order FW-88310 purchase confirmation"
-        let files: [(String, String)] = [("fernway.txt", targetText)] + (1...20).map {
+        // Target shares zero keywords with title, visible text, or draft — only contextual vector search finds it.
+        let files: [(String, String)] = [("order.txt", "Confirmation FW-88310 oak tabletop motor unit")] + (1...20).map {
             ("filler-\($0).txt", "Sure let me double check what we agreed on regarding project alpha \($0)")
         }
         for (name, text) in files {
@@ -404,12 +463,12 @@ import Testing
         let recall = Recall(store: store, vectors: vectors, embedder: embedder, decider: decider)
         let ctx = ContextSnapshot(
             appName: "Mail",
-            windowTitle: "Re: Fernway standing desk warranty - Google Chrome - Personal",
+            windowTitle: "Re: ergonomic workstation replacement - Google Chrome - Personal",
             focusedText: "Sure, let me double check what we agreed on.",
-            visibleText: "Fernway Support: Please send your standing desk warranty order confirmation."
+            visibleText: "Support: Please reply about your ergonomic workstation claim."
         )
         let response = try await recall.run(RecallRequest(context: ctx, trigger: .ambient, limit: 5))
-        #expect(response.suggestions.first?.item.title == "fernway.txt")
+        #expect(response.suggestions.first?.item.title == "order.txt")
         #expect(response.suggestions.first?.confidence == 0.92)
     }
 }

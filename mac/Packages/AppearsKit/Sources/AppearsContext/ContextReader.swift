@@ -71,7 +71,7 @@ public final class ContextReader {
     ]
 
     private static let editableRoles: Set<String> = [
-        kAXTextAreaRole, kAXTextFieldRole, kAXComboBoxRole, "AXWebArea",
+        kAXTextAreaRole, kAXTextFieldRole, kAXComboBoxRole,
     ]
 
     private func observeFrontmost() {
@@ -127,7 +127,12 @@ public final class ContextReader {
             let role: String = attribute(focused, kAXRoleAttribute) ?? ""
             let subrole: String = attribute(focused, kAXSubroleAttribute) ?? ""
             guard subrole != (kAXSecureTextFieldSubrole as String) else { return }
-            let editable = Self.editableRoles.contains(role) || attribute(focused, "AXEditableAncestor") as AXUIElement? != nil
+            var valueSettable = DarwinBoolean(false)
+            let webEditable = role == "AXWebArea"
+                && AXUIElementIsAttributeSettable(focused, kAXValueAttribute as CFString, &valueSettable) == .success
+                && valueSettable.boolValue
+            let editable = Self.editableRoles.contains(role) || webEditable
+                || attribute(focused, "AXEditableAncestor") as AXUIElement? != nil
             let refcon = Unmanaged.passUnretained(self).toOpaque()
             AXObserverAddNotification(observer, focused, kAXSelectedTextChangedNotification as CFString, refcon)
             if editable {
@@ -317,6 +322,7 @@ struct TreeWalk {
         var candidate: AXUIElement?
         for _ in 0..<12 {
             guard let current = cursor, !CFEqual(current, root) else { break }
+            AXUIElementSetMessagingTimeout(current, 0.05)
             let role: String = attribute(current, kAXRoleAttribute) ?? ""
             if role == "AXWebArea" { return current }
             if Self.contentContainerRoles.contains(role), candidate == nil { candidate = current }
@@ -331,20 +337,20 @@ struct TreeWalk {
         var queue: [AXUIElement] = [start]
         var cursor = 0
         while cursor < queue.count, visitedCount < Self.nodeBudget, characters < limit {
-            if visitedCount % 64 == 0, Date().timeIntervalSince(started) > Self.timeBudget { break }
+            if Date().timeIntervalSince(started) > Self.timeBudget { break }
             let element = queue[cursor]
             cursor += 1
             guard visitedElements.insert(AXElementKey(element: element)).inserted else { continue }
             visitedCount += 1
+            // Bound every AX IPC on this element before reading any attribute so a stalled
+            // descendant cannot block synchronous main-actor capture past the time budget.
+            AXUIElementSetMessagingTimeout(element, 0.05)
             let role: String = attribute(element, kAXRoleAttribute) ?? ""
             if Self.skippedRoles.contains(role) { continue }
             let subrole: String = attribute(element, kAXSubroleAttribute) ?? ""
             // Never read or descend into secure password fields (AXSecureTextField is a subrole).
             if subrole == (kAXSecureTextFieldSubrole as String) { continue }
 
-            if Self.contentContainerRoles.contains(role) {
-                AXUIElementSetMessagingTimeout(element, 0.15)
-            }
             if role == "AXWebArea", url == nil, let link: URL = attribute(element, kAXURLAttribute) {
                 url = link.absoluteString
             }

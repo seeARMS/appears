@@ -76,15 +76,14 @@ public struct ContextSnapshot: Sendable, Codable, Equatable {
         return digest.prefix(12).map { String(format: "%02x", $0) }.joined()
     }
 
-    /// Identifies the current draft and selection, plus the start and end of the window's
-    /// visible text (so scrolling or a new message at the bottom counts as a change).
+    /// Identifies the current draft, selection, and visible text (up to the accessibility walk
+    /// budget, so scrolling or edits anywhere in the window invalidate stale results).
     /// Hashed with a per-install salt so it can't be reversed into words.
     public func fingerprint(salt: String) -> String {
-        let visibleHead = String(visibleText.prefix(400))
-        let visibleTail = visibleText.count > 400 ? String(visibleText.suffix(400)) : ""
+        let visible = String(visibleText.prefix(12_000))
         let normalized = [bundleID, windowTitle, documentPath ?? "", url ?? "",
                           QueryBuilder.clean(focusedText),
-                          QueryBuilder.clean(selection), visibleHead, visibleTail]
+                          QueryBuilder.clean(selection), visible]
             .joined(separator: "\u{1F}")
             .lowercased()
             .filter { !$0.isWhitespace }
