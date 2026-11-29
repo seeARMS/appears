@@ -3,20 +3,96 @@ import Foundation
 
 /// Every unit's vector in memory, searched by brute force.
 ///
-/// Vectors are stored in separate contiguous float16 buffers per `UnitKind`, so an image search
-/// never touches text vectors. Searches take a shared read lock, convert L2-sized float16 tiles
-/// with Accelerate's NEON `vImageConvert_Planar16FtoPlanarF`, and multiply with AMX-accelerated
-/// `cblas_sgemv` across cores using one reusable scratch tile per worker.
+/// Vectors are stored in separate fixed-cap float16 slabs per `UnitKind`, so an image search
+/// never touches text vectors and appending after a large startup load never triggers 2× array
+/// doubling. Searches take a shared read lock, convert L2-sized float16 tiles with Accelerate's
+/// NEON `vImageConvert_Planar16FtoPlanarF`, and multiply with AMX-accelerated `vDSP_mmul` across
+/// cores using one reusable scratch tile per worker.
 public final class VectorIndex: @unchecked Sendable {
     public let dimension: Int
 
-    private struct Bucket {
-        var ids: [Int64] = []
-        var vectors: [Float16] = []
+    /// Rows per contiguous slab (exact multiple of `tileRows`, ~24 MiB per full 768-d slab).
+    static let slabRows = 16_384
 
-        mutating func reserveCapacity(_ count: Int, dimension: Int) {
-            ids.reserveCapacity(count)
-            vectors.reserveCapacity(count * dimension)
+    private struct Bucket: Sendable {
+        var ids: [Int64] = []
+        var slabs: [[Float16]] = []
+
+        mutating func reserveIDs(_ count: Int) {
+            if count > ids.capacity { ids.reserveCapacity(count) }
+        }
+
+        mutating func append(id: Int64, halves: UnsafeBufferPointer<Float16>, dimension: Int, expectedTotalRows: Int? = nil) {
+            let row = ids.count
+            let slabIndex = row / VectorIndex.slabRows
+            let slabCapacityElements = VectorIndex.slabRows * dimension
+            if slabIndex == slabs.count {
+                var slab: [Float16] = []
+                if let expectedTotalRows {
+                    let remaining = max(1, expectedTotalRows - slabIndex * VectorIndex.slabRows)
+                    slab.reserveCapacity(min(VectorIndex.slabRows, remaining) * dimension)
+                } else {
+                    slab.reserveCapacity(min(VectorIndex.slabRows, 64) * dimension)
+                }
+                slabs.append(slab)
+            }
+            // Cap capacity growth at one slab so appending past startup never doubles a multi-GB buffer.
+            if slabs[slabIndex].count + dimension > slabs[slabIndex].capacity {
+                let currentRows = slabs[slabIndex].count / dimension
+                let targetRows = min(VectorIndex.slabRows, max(64, max(currentRows + 1, currentRows * 2)))
+                slabs[slabIndex].reserveCapacity(min(slabCapacityElements, targetRows * dimension))
+            }
+            slabs[slabIndex].append(contentsOf: halves)
+            ids.append(id)
+        }
+
+        mutating func replace(row: Int, with halves: UnsafeBufferPointer<Float16>, dimension: Int) {
+            let slabIndex = row / VectorIndex.slabRows
+            let localOffset = (row % VectorIndex.slabRows) * dimension
+            guard let source = halves.baseAddress else { return }
+            slabs[slabIndex].withUnsafeMutableBufferPointer { dst in
+                guard let base = dst.baseAddress else { return }
+                base.advanced(by: localOffset).update(from: source, count: dimension)
+            }
+        }
+
+        mutating func moveLastRow(to row: Int, dimension: Int) -> Int64? {
+            let last = ids.count - 1
+            let lastSlab = last / VectorIndex.slabRows
+            let movedID: Int64?
+            if row != last {
+                let id = ids[last]
+                ids[row] = id
+                movedID = id
+                let dstSlab = row / VectorIndex.slabRows
+                let srcOffset = (last % VectorIndex.slabRows) * dimension
+                let dstOffset = (row % VectorIndex.slabRows) * dimension
+                if dstSlab == lastSlab {
+                    slabs[dstSlab].withUnsafeMutableBufferPointer { buf in
+                        guard let base = buf.baseAddress else { return }
+                        base.advanced(by: dstOffset).update(from: base.advanced(by: srcOffset), count: dimension)
+                    }
+                } else {
+                    slabs[lastSlab].withUnsafeBufferPointer { src in
+                        slabs[dstSlab].withUnsafeMutableBufferPointer { dst in
+                            guard let srcBase = src.baseAddress, let dstBase = dst.baseAddress else { return }
+                            dstBase.advanced(by: dstOffset).update(from: srcBase.advanced(by: srcOffset), count: dimension)
+                        }
+                    }
+                }
+            } else {
+                movedID = nil
+            }
+            ids.removeLast()
+            slabs[lastSlab].removeLast(dimension)
+            if slabs[lastSlab].isEmpty {
+                slabs.removeLast()
+            }
+            return movedID
+        }
+
+        var allocatedVectorElements: Int {
+            slabs.reduce(0) { $0 + $1.capacity }
         }
     }
 
@@ -31,6 +107,16 @@ public final class VectorIndex: @unchecked Sendable {
 
     public var count: Int { lock.read { text.ids.count + image.ids.count } }
 
+    /// Total `Float16` element capacity currently allocated across all vector slabs. For tests.
+    var allocatedVectorElements: Int {
+        lock.read { text.allocatedVectorElements + image.allocatedVectorElements }
+    }
+
+    /// Number of allocated vector slabs across both kinds. For tests.
+    var slabCount: Int {
+        lock.read { text.slabs.count + image.slabs.count }
+    }
+
     /// Adds or replaces a vector.
     public func upsert(id: Int64, kind: UnitKind, vector: [Float]) {
         upsert(id: id, kind: kind, halves: vector.map { Float16($0) })
@@ -43,26 +129,26 @@ public final class VectorIndex: @unchecked Sendable {
         }
     }
 
-    /// Loads many vectors under one write lock with pre-reserved storage and zero per-row allocations.
+    /// Loads many vectors under one write lock with pre-reserved slabs and zero per-row allocations.
     func loadBulk(textCapacity: Int, imageCapacity: Int, _ body: ((Int64, UnitKind, UnsafeBufferPointer<Float16>) -> Void) throws -> Void) rethrows {
         try lock.write {
-            if textCapacity > text.ids.count { text.reserveCapacity(textCapacity, dimension: dimension) }
-            if imageCapacity > image.ids.count { image.reserveCapacity(imageCapacity, dimension: dimension) }
+            if textCapacity > text.ids.count { text.reserveIDs(textCapacity + min(textCapacity, Self.slabRows)) }
+            if imageCapacity > image.ids.count { image.reserveIDs(imageCapacity + min(imageCapacity, Self.slabRows)) }
             locations.reserveCapacity(max(locations.count, textCapacity + imageCapacity))
             try body { id, kind, halves in
                 guard halves.count == dimension else { return }
-                upsertUnlocked(id: id, kind: kind, halves: halves)
+                let expected = kind == .text ? textCapacity : imageCapacity
+                upsertUnlocked(id: id, kind: kind, halves: halves, expectedTotalRows: expected)
             }
         }
     }
 
-    private func upsertUnlocked(id: Int64, kind: UnitKind, halves: UnsafeBufferPointer<Float16>) {
+    private func upsertUnlocked(id: Int64, kind: UnitKind, halves: UnsafeBufferPointer<Float16>, expectedTotalRows: Int? = nil) {
         if let existing = locations[id] {
             if existing.kind == kind {
-                let start = existing.row * dimension
                 switch kind {
-                case .text: text.vectors.replaceSubrange(start..<(start + dimension), with: halves)
-                case .image: image.vectors.replaceSubrange(start..<(start + dimension), with: halves)
+                case .text: text.replace(row: existing.row, with: halves, dimension: dimension)
+                case .image: image.replace(row: existing.row, with: halves, dimension: dimension)
                 }
                 return
             }
@@ -71,12 +157,10 @@ public final class VectorIndex: @unchecked Sendable {
         switch kind {
         case .text:
             locations[id] = (.text, text.ids.count)
-            text.ids.append(id)
-            text.vectors.append(contentsOf: halves)
+            text.append(id: id, halves: halves, dimension: dimension, expectedTotalRows: expectedTotalRows)
         case .image:
             locations[id] = (.image, image.ids.count)
-            image.ids.append(id)
-            image.vectors.append(contentsOf: halves)
+            image.append(id: id, halves: halves, dimension: dimension, expectedTotalRows: expectedTotalRows)
         }
     }
 
@@ -91,26 +175,15 @@ public final class VectorIndex: @unchecked Sendable {
     private func removeUnlocked(id: Int64) {
         guard let location = locations.removeValue(forKey: id) else { return }
         switch location.kind {
-        case .text: removeRow(location.row, kind: .text, from: &text)
-        case .image: removeRow(location.row, kind: .image, from: &image)
-        }
-    }
-
-    private func removeRow(_ row: Int, kind: UnitKind, from bucket: inout Bucket) {
-        let last = bucket.ids.count - 1
-        if row != last {
-            let movedID = bucket.ids[last]
-            bucket.ids[row] = movedID
-            let from = last * dimension
-            let to = row * dimension
-            bucket.vectors.withUnsafeMutableBufferPointer { buffer in
-                guard let base = buffer.baseAddress else { return }
-                base.advanced(by: to).update(from: base.advanced(by: from), count: dimension)
+        case .text:
+            if let movedID = text.moveLastRow(to: location.row, dimension: dimension) {
+                locations[movedID] = (.text, location.row)
             }
-            locations[movedID] = (kind, row)
+        case .image:
+            if let movedID = image.moveLastRow(to: location.row, dimension: dimension) {
+                locations[movedID] = (.image, location.row)
+            }
         }
-        bucket.ids.removeLast()
-        bucket.vectors.removeLast(dimension)
     }
 
     public func removeAll() {
@@ -130,13 +203,14 @@ public final class VectorIndex: @unchecked Sendable {
             let dim = dimension
             for id in ids where result[id] == nil {
                 guard let location = locations[id] else { continue }
-                let start = location.row * dim
+                let slabIndex = location.row / Self.slabRows
+                let localOffset = (location.row % Self.slabRows) * dim
                 var floats = [Float](repeating: 0, count: dim)
                 switch location.kind {
                 case .text:
-                    Self.convertRow(from: text.vectors, offset: start, count: dim, into: &floats)
+                    Self.convertRow(from: text.slabs[slabIndex], offset: localOffset, count: dim, into: &floats)
                 case .image:
-                    Self.convertRow(from: image.vectors, offset: start, count: dim, into: &floats)
+                    Self.convertRow(from: image.slabs[slabIndex], offset: localOffset, count: dim, into: &floats)
                 }
                 result[id] = floats
             }
@@ -183,53 +257,61 @@ public final class VectorIndex: @unchecked Sendable {
         let rowsPerWorker = (rowCount + maxWorkers - 1) / maxWorkers
         let partials = Partials(count: maxWorkers)
 
-        bucket.vectors.withUnsafeBufferPointer { vectors in
-            query.withUnsafeBufferPointer { queryPtr in
-                nonisolated(unsafe) let vectorsBase = vectors.baseAddress!
-                nonisolated(unsafe) let queryBase = queryPtr.baseAddress!
-                DispatchQueue.concurrentPerform(iterations: maxWorkers) { worker in
-                    let startRow = worker * rowsPerWorker
-                    let endRow = min(rowCount, startRow + rowsPerWorker)
-                    guard startRow < endRow else { return }
-                    let allocRows = min(tileRows, endRow - startRow)
-                    var floats = [Float](repeating: 0, count: allocRows * dimension)
-                    var scores = [Float](repeating: 0, count: allocRows)
-                    var top = TopK(limit: limit)
-                    floats.withUnsafeMutableBufferPointer { floatBuf in
-                        scores.withUnsafeMutableBufferPointer { scoreBuf in
-                            let dstBase = floatBuf.baseAddress!
-                            let scoreBase = scoreBuf.baseAddress!
-                            var row = startRow
-                            while row < endRow {
-                                let count = min(tileRows, endRow - row)
-                                let elementCount = count * dimension
-                                var srcImage = vImage_Buffer(
-                                    data: UnsafeMutableRawPointer(mutating: vectorsBase.advanced(by: row * dimension)),
-                                    height: 1, width: vImagePixelCount(elementCount),
-                                    rowBytes: elementCount * MemoryLayout<Float16>.stride
-                                )
-                                var dstImage = vImage_Buffer(
-                                    data: UnsafeMutableRawPointer(dstBase),
-                                    height: 1, width: vImagePixelCount(elementCount),
-                                    rowBytes: elementCount * MemoryLayout<Float>.stride
-                                )
-                                vImageConvert_Planar16FtoPlanarF(&srcImage, &dstImage, 0)
-                                // scores (count × 1) = floats (count × dimension) · query (dimension × 1)
-                                vDSP_mmul(
-                                    dstBase, 1,
-                                    queryBase, 1,
-                                    scoreBase, 1,
-                                    vDSP_Length(count), 1, vDSP_Length(dimension)
-                                )
-                                for offset in 0..<count {
-                                    top.insert(row: row + offset, score: scoreBase[offset])
+        let slabs = bucket.slabs
+        let slabRows = Self.slabRows
+        query.withUnsafeBufferPointer { queryPtr in
+            nonisolated(unsafe) let queryBase = queryPtr.baseAddress!
+            DispatchQueue.concurrentPerform(iterations: maxWorkers) { worker in
+                let startRow = worker * rowsPerWorker
+                let endRow = min(rowCount, startRow + rowsPerWorker)
+                guard startRow < endRow else { return }
+                let allocRows = min(tileRows, endRow - startRow)
+                var floats = [Float](repeating: 0, count: allocRows * dimension)
+                var scores = [Float](repeating: 0, count: allocRows)
+                var top = TopK(limit: limit)
+                floats.withUnsafeMutableBufferPointer { floatBuf in
+                    scores.withUnsafeMutableBufferPointer { scoreBuf in
+                        let dstBase = floatBuf.baseAddress!
+                        let scoreBase = scoreBuf.baseAddress!
+                        var row = startRow
+                        while row < endRow {
+                            let slabIndex = row / slabRows
+                            let slabStartRow = slabIndex * slabRows
+                            let slabEnd = min(endRow, slabStartRow + slabRows)
+                            slabs[slabIndex].withUnsafeBufferPointer { slabBuf in
+                                guard let slabBase = slabBuf.baseAddress else { return }
+                                while row < slabEnd {
+                                    let localRow = row - slabStartRow
+                                    let count = min(tileRows, slabEnd - row)
+                                    let elementCount = count * dimension
+                                    var srcImage = vImage_Buffer(
+                                        data: UnsafeMutableRawPointer(mutating: slabBase.advanced(by: localRow * dimension)),
+                                        height: 1, width: vImagePixelCount(elementCount),
+                                        rowBytes: elementCount * MemoryLayout<Float16>.stride
+                                    )
+                                    var dstImage = vImage_Buffer(
+                                        data: UnsafeMutableRawPointer(dstBase),
+                                        height: 1, width: vImagePixelCount(elementCount),
+                                        rowBytes: elementCount * MemoryLayout<Float>.stride
+                                    )
+                                    vImageConvert_Planar16FtoPlanarF(&srcImage, &dstImage, 0)
+                                    // scores (count × 1) = floats (count × dimension) · query (dimension × 1)
+                                    vDSP_mmul(
+                                        dstBase, 1,
+                                        queryBase, 1,
+                                        scoreBase, 1,
+                                        vDSP_Length(count), 1, vDSP_Length(dimension)
+                                    )
+                                    for offset in 0..<count {
+                                        top.insert(row: row + offset, score: scoreBase[offset])
+                                    }
+                                    row += count
                                 }
-                                row += count
                             }
                         }
                     }
-                    partials.set(worker, top)
                 }
+                partials.set(worker, top)
             }
         }
 

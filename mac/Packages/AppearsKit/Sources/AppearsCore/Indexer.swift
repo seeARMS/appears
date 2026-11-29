@@ -557,35 +557,53 @@ public actor Indexer {
         try Task.checkCancellation()
         guard revision == contentRevision(for: item), try store.pendingSignature(itemID: item.id) == signature else { return }
         if let fileVersion, try photoChanged(item, since: fileVersion, signature: signature) { return }
-        guard let extraction, !extraction.isEmpty else {
+        guard var extraction, !extraction.isEmpty else {
             try store.markFailed(itemID: item.id, signature: signature)
             return
         }
         var units: [(unit: Unit, vector: [Float])] = []
         let title = item.source != .file ? item.title : "\(item.title) (\((item.folder as NSString).lastPathComponent))"
-        if !extraction.texts.isEmpty {
-            let documents = extraction.texts.map { EmbeddingDocument(title: title, text: $0.text) }
+        let textItems = extraction.texts
+        extraction.texts.removeAll(keepingCapacity: false)
+        if !textItems.isEmpty {
+            let documents = textItems.map { EmbeddingDocument(title: title, text: $0.text) }
             var vectors: [[Float]] = []
             for batch in documents.chunked(8) { vectors += try await embedder.embed(documents: Array(batch)) }
-            for (text, vector) in zip(extraction.texts, vectors) {
+            for (text, vector) in zip(textItems, vectors) {
                 units.append((Unit(kind: .text, locator: text.locator, text: text.text), vector))
             }
         }
-        if !extraction.images.isEmpty, embedder.supportsImages {
-            var vectors: [[Float]] = []
+        var imageItems = extraction.images.map { Optional($0) }
+        extraction.images.removeAll(keepingCapacity: false)
+        let imageCount = imageItems.count
+        if imageCount > 0, embedder.supportsImages {
             if let preparedImages {
-                for image in preparedImages { vectors.append(try await image.vector()) }
+                for (index, prepared) in preparedImages.enumerated() where index < imageItems.count {
+                    guard let entry = imageItems[index] else { continue }
+                    imageItems[index] = nil
+                    let vector = try await prepared.vector()
+                    units.append((Unit(kind: .image, locator: entry.locator, text: entry.text), vector))
+                }
             } else {
-                vectors = try await embedder.embed(images: extraction.images.map(\.image))
+                // Release each rendered page image right after embedding instead of retaining all 24
+                // scanned PDF pages across the entire item.
+                for index in imageItems.indices {
+                    guard let entry = imageItems[index] else { continue }
+                    imageItems[index] = nil
+                    guard let vector = try await embedder.embed(images: [entry.image]).first else { continue }
+                    units.append((Unit(kind: .image, locator: entry.locator, text: entry.text), vector))
+                }
             }
-            for (image, vector) in zip(extraction.images, vectors) {
-                units.append((Unit(kind: .image, locator: image.locator, text: image.text), vector))
+            if imageCount > 1, let gemma = embedder as? any UnloadsVision {
+                await gemma.releaseIdleMemory()
             }
-        } else if !extraction.images.isEmpty {
+        } else if imageCount > 0 {
             // Without an image model, images are found by their OCR text or name.
-            let documents = extraction.images.map { EmbeddingDocument(title: title, text: $0.text.isEmpty ? item.title : $0.text) }
+            let entries = imageItems.compactMap { $0 }
+            imageItems.removeAll(keepingCapacity: false)
+            let documents = entries.map { EmbeddingDocument(title: title, text: $0.text.isEmpty ? item.title : $0.text) }
             let vectors = try await embedder.embed(documents: documents)
-            for (image, vector) in zip(extraction.images, vectors) {
+            for (image, vector) in zip(entries, vectors) {
                 units.append((Unit(kind: .text, locator: image.locator, text: image.text), vector))
             }
         }

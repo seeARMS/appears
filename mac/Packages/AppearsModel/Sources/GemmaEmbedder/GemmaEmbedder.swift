@@ -1,3 +1,4 @@
+import Accelerate
 import CoreGraphics
 import EmbeddingGemma2
 import Foundation
@@ -44,17 +45,29 @@ public final class GemmaEmbedder: Embedder {
     /// MLX keeps freed GPU buffers for reuse, and by default it keeps up to its memory limit:
     /// 95% of the GPU's working set, about 36 GB on a 48 GB Mac. Each batch pads to a
     /// different length, so buffers rarely match and the cache only grows. A first index of
-    /// a large history filled it, ran the Mac out of swap and stalled the app. 1 GB is plenty
-    /// while indexing; when idle we clear the cache so unified memory stays lean.
-    static let cacheLimit = 1 << 30
+    /// a large history filled it, ran the Mac out of swap and stalled the app. 384 MiB is plenty
+    /// while indexing and leaves room when the 4B decision model loads; idle periods clear it.
+    static let cacheLimit = 384 << 20
     static let idleUnloadDelay: Duration = .seconds(60)
 
     public static func load(
         from folder: URL, dimension: Int = 768, imageTokens: Int = 280, fastTokenizer: Bool = true
     ) async throws -> GemmaEmbedder {
         Memory.cacheLimit = cacheLimit
-        let encoder = try await TextEncoder(directory: folder)
         let tokenizer = fastTokenizer ? try GemmaTokenizer(contentsOf: folder.appending(path: "tokenizer.json")) : nil
+        let mediaTokens: MediaTokenIDs? = tokenizer.flatMap { tok in
+            guard let imageStart = tok.addedTokenIDs["<|image>"],
+                  let imagePatch = tok.addedTokenIDs["<|image|>"],
+                  let imageEnd = tok.addedTokenIDs["<image|>"] else { return nil }
+            return MediaTokenIDs(
+                bos: tok.bos, eos: tok.eos,
+                imageStart: imageStart, imagePatch: imagePatch, imageEnd: imageEnd,
+                audioStart: tok.addedTokenIDs["<|audio>"],
+                audioPatch: tok.addedTokenIDs["<|audio|>"],
+                audioEnd: tok.addedTokenIDs["<audio|>"]
+            )
+        }
+        let encoder = try await TextEncoder(directory: folder, loadTokenizer: tokenizer == nil, mediaTokens: mediaTokens)
         // The vision tower loads on the first image and unloads after indexing (`unloadVision`)
         // or when idle, so the always-on engine keeps only the text encoder resident.
         let manifest = try? JSONDecoder().decode(
@@ -83,9 +96,14 @@ public final class GemmaEmbedder: Embedder {
 
     public func embed(images: [CGImage]) async throws -> [[Float]] {
         var vectors: [[Float]] = []
-        for image in images {
+        vectors.reserveCapacity(images.count)
+        for (index, image) in images.enumerated() {
             vectors.append(try await prepare(image: image).vector())
+            if images.count > 1, (index + 1) % 4 == 0 {
+                Memory.clearCache()
+            }
         }
+        if images.count > 1 { Memory.clearCache() }
         return vectors
     }
 
@@ -130,8 +148,9 @@ public final class GemmaEmbedder: Embedder {
         }
     }
 
-    /// Releases freed MLX GPU buffers after indexing or idle periods, even for text-only runs.
+    /// Releases freed MLX GPU buffers and any lazily loaded fallback tokenizer after indexing or idle periods.
     public func releaseIdleMemory() async {
+        if tokenizer != nil { await encoder.unloadTokenizer() }
         Memory.clearCache()
     }
 
@@ -150,10 +169,11 @@ public final class GemmaEmbedder: Embedder {
     }
 
     /// The encoder takes opaque sRGB pixels. Screenshots are often PNGs with an alpha
-    /// channel, so draw onto white first.
+    /// channel, so draw onto white first, then drop the alpha byte via Accelerate vImage.
     static func opaqueRGB(_ image: CGImage) throws -> RGBImage {
         let width = image.width
         let height = image.height
+        guard width > 0, height > 0 else { throw EmbeddingError.invalid("Empty image") }
         var rgba = [UInt8](repeating: 255, count: width * height * 4)
         let drawn = rgba.withUnsafeMutableBytes { pixels -> Bool in
             guard let context = CGContext(
@@ -168,11 +188,17 @@ public final class GemmaEmbedder: Embedder {
         }
         guard drawn else { throw EmbeddingError.invalid("Couldn't draw the image") }
         var rgb = [UInt8](repeating: 0, count: width * height * 3)
-        for pixel in 0..<(width * height) {
-            rgb[pixel * 3] = rgba[pixel * 4]
-            rgb[pixel * 3 + 1] = rgba[pixel * 4 + 1]
-            rgb[pixel * 3 + 2] = rgba[pixel * 4 + 2]
+        let error = rgba.withUnsafeMutableBytes { srcBytes -> vImage_Error in
+            rgb.withUnsafeMutableBytes { dstBytes -> vImage_Error in
+                guard let srcBase = srcBytes.baseAddress, let dstBase = dstBytes.baseAddress else {
+                    return vImage_Error(kvImageNullPointerArgument)
+                }
+                var src = vImage_Buffer(data: srcBase, height: vImagePixelCount(height), width: vImagePixelCount(width), rowBytes: width * 4)
+                var dst = vImage_Buffer(data: dstBase, height: vImagePixelCount(height), width: vImagePixelCount(width), rowBytes: width * 3)
+                return vImageConvert_RGBA8888toRGB888(&src, &dst, vImage_Flags(kvImageNoFlags))
+            }
         }
+        guard error == kvImageNoError else { throw EmbeddingError.invalid("Couldn't convert image to RGB") }
         return try RGBImage(width: width, height: height, bytes: rgb)
     }
 }

@@ -240,6 +240,78 @@ private actor ConcurrencyTrackingEmbedder: Embedder {
         #expect(index.search(query, kind: .image, limit: 1).first?.id != 1025)
     }
 
+    @Test func vectorIndexSlabsAvoidDoublingAndSupportCrossSlabOps() {
+        let dim = 8
+        let slabRows = VectorIndex.slabRows
+        let initialCount = slabRows * 2 + 100
+        let index = VectorIndex(dimension: dim)
+
+        func basis(_ axis: Int) -> [Float] {
+            var v = [Float](repeating: 0, count: dim)
+            v[axis % dim] = 1
+            return v
+        }
+
+        let target0: Int64 = 42
+        let target1: Int64 = Int64(slabRows + 500)
+        let target2: Int64 = Int64(slabRows * 2 + 50)
+
+        index.loadBulk(textCapacity: initialCount, imageCapacity: 0) { append in
+            for i in 1...initialCount {
+                let id = Int64(i)
+                let axis: Int
+                if id == target0 { axis = 0 }
+                else if id == target1 { axis = 1 }
+                else if id == target2 { axis = 2 }
+                else { axis = 3 + (i % (dim - 3)) }
+                let halves = basis(axis).map(Float16.init)
+                halves.withUnsafeBufferPointer { append(id, .text, $0) }
+            }
+        }
+        #expect(index.count == initialCount)
+        #expect(index.slabCount == 3)
+        let allocatedAfterBulk = index.allocatedVectorElements
+        #expect(allocatedAfterBulk >= initialCount * dim)
+
+        // Appending past a full bulk load must grow only the trailing slab, never doubling prior slabs.
+        for offset in 1...200 {
+            let id = Int64(initialCount + offset)
+            index.upsert(id: id, kind: .text, vector: basis(4))
+        }
+        #expect(index.count == initialCount + 200)
+        #expect(index.slabCount == 3)
+        let maxExpectedAllocated = (initialCount + 200 + slabRows) * dim
+        #expect(index.allocatedVectorElements <= maxExpectedAllocated)
+        // Confirm we did not double the first two full slabs.
+        #expect(index.allocatedVectorElements < allocatedAfterBulk + slabRows * dim)
+
+        // Cross-slab search and vector lookup find targets in every slab.
+        #expect(index.search(basis(0), kind: .text, limit: 1).first?.id == target0)
+        #expect(index.search(basis(1), kind: .text, limit: 1).first?.id == target1)
+        #expect(index.search(basis(2), kind: .text, limit: 1).first?.id == target2)
+        let fetched = index.vectors(for: [target0, target1, target2])
+        #expect(fetched[target0]?[0] == 1)
+        #expect(fetched[target1]?[1] == 1)
+        #expect(fetched[target2]?[2] == 1)
+
+        // Updating in place across slab 0 and swap-removing across slab 2 -> slab 0 preserves integrity
+        // and frees the trailing slab once emptied.
+        index.upsert(id: target0, kind: .text, vector: basis(1))
+        #expect(index.vectors(for: [target0])[target0]?[1] == 1)
+
+        // Delete target0 (in slab 0) — moves the last row from slab 2 into slab 0 — then drain slab 2.
+        var toRemove: [Int64] = [target0]
+        for id in Int64(slabRows * 2 + 1)...Int64(initialCount + 199) {
+            toRemove.append(id)
+        }
+        index.remove(ids: toRemove)
+        #expect(index.count == slabRows * 2)
+        #expect(index.slabCount == 2)
+        // The last row (initialCount + 200) moved into slab 0 and must still be readable.
+        #expect(index.vectors(for: [Int64(initialCount + 200)])[Int64(initialCount + 200)]?[4] == 1)
+        #expect(index.search(basis(1), kind: .text, limit: 1).first?.id == target1)
+    }
+
     @Test func typedSearchSkipsDeciderWhileRelatedUsesDeciderAndSupportsCancellation() async throws {
         let folder = FileManager.default.temporaryDirectory.appending(path: "appears-stage1-engine-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: folder) }

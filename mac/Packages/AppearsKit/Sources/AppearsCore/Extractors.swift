@@ -227,20 +227,29 @@ public enum Extractor {
     // MARK: - PDF
 
     static func extractPDF(_ url: URL, item: Item) async -> Extraction? {
-        guard !Task.isCancelled, let document = PDFDocument(url: url), !document.isLocked else { return nil }
+        guard !Task.isCancelled else { return nil }
+        guard let document = autoreleasepool(invoking: { PDFDocument(url: url) }), !document.isLocked else { return nil }
         var extraction = Extraction()
-        for index in 0..<min(document.pageCount, maxPages) {
+        let pageCount = min(document.pageCount, maxPages)
+        for index in 0..<pageCount {
             if Task.isCancelled { return nil }
-            guard let page = document.page(at: index) else { continue }
-            let text = (page.string ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
             let number = index + 1
-            if text.count >= 200 {
-                for chunk in chunks(text, limit: chunksPerPage) { extraction.texts.append((.page(number), chunk)) }
-            } else if let image = render(page) {
+            // Drain PDFKit / NSImage autoreleased temporaries on each page so cooperative threads
+            // don't retain multi-megabyte page buffers across a 24-page scan.
+            let pageContent: (text: String, image: CGImage?)? = autoreleasepool {
+                guard let page = document.page(at: index) else { return nil }
+                let text = (page.string ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                if text.count >= 200 { return (text, nil) }
+                return (text, render(page))
+            }
+            guard let pageContent else { continue }
+            if pageContent.text.count >= 200 {
+                for chunk in chunks(pageContent.text, limit: chunksPerPage) { extraction.texts.append((.page(number), chunk)) }
+            } else if let image = pageContent.image {
                 // A scan, or a page that's mostly a picture.
                 let ocr = await recognizeText(in: image)
                 if Task.isCancelled { return nil }
-                extraction.images.append((.page(number), image, ocr.isEmpty ? text : ocr))
+                extraction.images.append((.page(number), image, ocr.isEmpty ? pageContent.text : ocr))
                 if ocr.count >= 12 { extraction.texts.append((.page(number), ocr)) }
             }
         }
@@ -249,26 +258,30 @@ public enum Extractor {
     }
 
     static func render(_ page: PDFPage, maxPixels: CGFloat = 1024) -> CGImage? {
-        let bounds = page.bounds(for: .mediaBox)
-        guard bounds.width > 0, bounds.height > 0 else { return nil }
-        let scale = maxPixels / max(bounds.width, bounds.height)
-        let size = NSSize(width: bounds.width * scale, height: bounds.height * scale)
-        let image = page.thumbnail(of: size, for: .mediaBox)
-        return image.cgImage(forProposedRect: nil, context: nil, hints: nil)
+        autoreleasepool {
+            let bounds = page.bounds(for: .mediaBox)
+            guard bounds.width > 0, bounds.height > 0 else { return nil }
+            let scale = maxPixels / max(bounds.width, bounds.height)
+            let size = NSSize(width: bounds.width * scale, height: bounds.height * scale)
+            let image = page.thumbnail(of: size, for: .mediaBox)
+            return image.cgImage(forProposedRect: nil, context: nil, hints: nil)
+        }
     }
 
     // MARK: - Images
 
     /// Decodes an image scaled so its longest side is at most `maxPixels`, EXIF orientation applied.
     public static func loadImage(_ url: URL, maxPixels: Int = 1024) -> CGImage? {
-        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil) else { return nil }
-        let options: [CFString: Any] = [
-            kCGImageSourceCreateThumbnailFromImageAlways: true,
-            kCGImageSourceCreateThumbnailWithTransform: true,
-            kCGImageSourceThumbnailMaxPixelSize: maxPixels,
-            kCGImageSourceShouldCacheImmediately: true,
-        ]
-        return CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary)
+        autoreleasepool {
+            guard let source = CGImageSourceCreateWithURL(url as CFURL, nil) else { return nil }
+            let options: [CFString: Any] = [
+                kCGImageSourceCreateThumbnailFromImageAlways: true,
+                kCGImageSourceCreateThumbnailWithTransform: true,
+                kCGImageSourceThumbnailMaxPixelSize: maxPixels,
+                kCGImageSourceShouldCacheImmediately: true,
+            ]
+            return CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary)
+        }
     }
 
     /// Icons, emoji and tiny UI assets aren't worth indexing, while cropped confirmation or

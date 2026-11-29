@@ -118,6 +118,8 @@ public actor LightningDecider: Decider {
 
     private func load() async throws -> Loaded {
         if let loaded { return loaded }
+        // Reclaim cached embedder scratch buffers before allocating ~2.4 GB of 4-bit weights.
+        Memory.clearCache()
         let model = try Qwen35Model(folder: folder)
         // swift-transformers doesn't know the class name "Qwen3_5Tokenizer"; it's Qwen2's
         // byte-level BPE, and the tests check every token against the Python tokenizer.

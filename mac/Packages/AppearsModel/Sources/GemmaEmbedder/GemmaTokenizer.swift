@@ -26,6 +26,7 @@ public final class GemmaTokenizer: Sendable {
     private let addedTokens: [String]
     /// First UTF-8 byte of each added token, so ordinary text with none of them skips the scan.
     private let addedFirstBytes: Set<UInt8>
+    public let addedTokenIDs: [String: Int]
     public let bos: Int
     public let eos: Int
 
@@ -103,7 +104,8 @@ public final class GemmaTokenizer: Sendable {
         }
         addedTokens = contents.map(\.0)
         addedFirstBytes = Set(addedTokens.compactMap { $0.utf8.first })
-        guard let bos = contents.first(where: { $0.0 == "<bos>" })?.1, let eos = contents.first(where: { $0.0 == "<eos>" })?.1
+        addedTokenIDs = Dictionary(contents, uniquingKeysWith: { _, latest in latest })
+        guard let bos = addedTokenIDs["<bos>"], let eos = addedTokenIDs["<eos>"]
         else { throw LoadError.unsupported("no <bos> or <eos>") }
         self.bos = bos
         self.eos = eos
