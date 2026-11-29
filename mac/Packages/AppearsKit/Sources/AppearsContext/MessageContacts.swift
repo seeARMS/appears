@@ -119,19 +119,58 @@ public struct MessageContacts: Sendable {
             text.folding(options: [.caseInsensitive, .diacriticInsensitive], locale: Locale(identifier: "en_US_POSIX"))
                 .trimmingCharacters(in: .whitespacesAndNewlines)
         }
-        let wanted = normalized(title)
-        guard !wanted.isEmpty else { return [] }
+        var raw = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        if raw.lowercased().hasPrefix("to:") {
+            raw = String(raw.dropFirst(3)).trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        let wanted = normalized(raw)
+        guard !wanted.isEmpty, wanted != "messages" else { return [] }
+        let wantedKey = Self.key(raw)
+        let titleParts: [String] = raw
+            .replacingOccurrences(of: " & ", with: ", ")
+            .split(separator: ",")
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
         var matches: [String: [Int64]] = [:]
         for chat in chats.values {
             if chat.isGroup {
-                if let name = chat.displayName, normalized(name) == wanted {
-                    matches["chat:\(chat.rowID)", default: []].append(chat.rowID)
+                if let name = chat.displayName?.trimmingCharacters(in: .whitespacesAndNewlines), !name.isEmpty {
+                    if normalized(name) == wanted {
+                        matches["chat:\(chat.rowID)", default: []].append(chat.rowID)
+                    }
+                } else if titleParts.count >= 2, titleParts.count == chat.participants.count {
+                    // Unnamed group chat: match when every participant in the title corresponds
+                    // 1-to-1 to a participant in this chat (in any order).
+                    var remaining = chat.participants.map(\.address)
+                    var allMatched = true
+                    for part in titleParts {
+                        let normPart = normalized(part)
+                        let keyPart = Self.key(part)
+                        if let idx = remaining.firstIndex(where: { addr in
+                            if let p = person(for: addr), normalized(p.name) == normPart { return true }
+                            return normalized(addr) == normPart || (!keyPart.isEmpty && Self.key(addr) == keyPart)
+                        }) {
+                            remaining.remove(at: idx)
+                        } else {
+                            allMatched = false
+                            break
+                        }
+                    }
+                    if allMatched && remaining.isEmpty {
+                        matches["chat:\(chat.rowID)", default: []].append(chat.rowID)
+                    }
                 }
-            } else if let handle = chat.participants.first {
-                if let person = person(for: handle.address), normalized(person.name) == wanted {
-                    matches["person:\(person.id)", default: []].append(chat.rowID)
-                } else if normalized(handle.address) == wanted {
-                    matches["address:\(Self.key(handle.address))", default: []].append(chat.rowID)
+            } else {
+                let address = chat.participants.first?.address ?? (chat.identifier.isEmpty ? nil : chat.identifier)
+                guard let address else { continue }
+                let resolved = person(for: address)
+                if let resolved, normalized(resolved.name) == wanted {
+                    matches["person:\(resolved.id)", default: []].append(chat.rowID)
+                } else if normalized(address) == wanted || (!wantedKey.isEmpty && Self.key(address) == wantedKey) {
+                    let identity = resolved.map { "person:\($0.id)" } ?? "address:\(Self.key(address))"
+                    matches[identity, default: []].append(chat.rowID)
+                } else if let resolved, let byTitleAddress = person(for: raw), byTitleAddress.id == resolved.id {
+                    matches["person:\(resolved.id)", default: []].append(chat.rowID)
                 }
             }
         }

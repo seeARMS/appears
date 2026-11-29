@@ -331,16 +331,24 @@ public struct ChatDatabase: Sendable {
             // A message can sit in two chats after chats merge; keep the first.
             guard seen.insert(rowID).inserted else { continue }
 
-            var text: String? = (row["text"] as String?)?.cleanedMessageText
-            if text == nil, let body: Data = row["attributedBody"] {
-                text = AttributedBody.string(from: body)?.cleanedMessageText
-            }
             let itemType: Int = row["item_type"] ?? 0
             let associatedType: Int = row["associated_message_type"] ?? 0
             let kind: Message.Kind =
                 itemType != 0 ? .groupEvent : (2000...3999).contains(associatedType) ? .reaction : .normal
             let editedValue: Int64 = row["date_edited"] ?? 0
             let retractedValue: Int64 = row["date_retracted"] ?? 0
+
+            // Edited iMessages update `attributedBody` while `text` can keep the pre-edit string.
+            var text: String?
+            if editedValue > 0, let body: Data = row["attributedBody"] {
+                text = AttributedBody.string(from: body)?.cleanedMessageText
+            }
+            if text == nil {
+                text = (row["text"] as String?)?.cleanedMessageText
+            }
+            if text == nil, let body: Data = row["attributedBody"] {
+                text = AttributedBody.string(from: body)?.cleanedMessageText
+            }
 
             messages.append(Message(
                 rowID: rowID,

@@ -286,7 +286,13 @@ struct ResultRow: View {
         self.selected = selected
         self.model = model
         self.close = close
-        evidence = SuggestionEvidence(suggestion, terms: model.shown?.evidenceTerms ?? [])
+        let source = suggestion.unit.text.isEmpty ? suggestion.snippet : suggestion.unit.text
+        evidence = SuggestionEvidence(
+            suggestion,
+            terms: model.shown?.evidenceTerms ?? [],
+            sourceText: model.contacts.displayText(source, for: suggestion.item),
+            evidenceText: suggestion.evidence.map { model.contacts.displayText($0.text, for: suggestion.item) }
+        )
         _thumbnail = State(initialValue: Thumbnails.cached(for: suggestion))
     }
 
@@ -311,7 +317,7 @@ struct ResultRow: View {
                         .lineLimit(3)
                 }
                 if selected, let line = suggestion.line, suggestion.evidence == nil {
-                    QuotedLine(line: line).padding(.top, 5)
+                    QuotedLine(line: model.contacts.displayLine(line, for: suggestion.item)).padding(.top, 5)
                 }
                 HStack(spacing: 4) {
                     if !evidence.metadata.isEmpty {
@@ -390,7 +396,7 @@ struct ResultRow: View {
                     }
                     if let line = suggestion.line {
                         Button("Copy Line") {
-                            line.copyToPasteboard()
+                            model.contacts.displayLine(line, for: suggestion.item).copyToPasteboard()
                             model.act(.copiedLine, on: suggestion)
                         }
                     }

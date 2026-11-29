@@ -303,6 +303,25 @@
         "Documents/Work/Workshop account.md"
       ],
       "line": "Username: robin.grove"
+    },
+    {
+      "name": "Reading a forwarded email with only quoted text",
+      "app": "Mail",
+      "title": "Fwd: Permit inspection",
+      "visible": "---------- Forwarded message ---------\n> Please have the kitchen remodel permit ready for the city inspector on Thursday.\n> Let me know if you still have the permit number from Ruiz & Daughters Builders.",
+      "expect": [
+        "Documents/House/Kitchen/permit-BLD-2024-0457.pdf"
+      ]
+    },
+    {
+      "name": "Asking in a reply whose topic lives only in the message above",
+      "app": "Mail",
+      "title": "Re: Standing desk warranty claim - Google Chrome - Personal",
+      "visible": "Fernway Support: To process your standing desk warranty replacement, please reply with your order number and purchase receipt.",
+      "focused": "Sure, let me dig up the receipt for you.",
+      "expect": [
+        "Downloads/Fernway order FW-88310.pdf"
+      ]
     }
   ],
   "search": [
@@ -528,6 +547,19 @@
       "title": "Design review",
       "focused": "Please review the amplifier enclosure design.",
       "visible": "When were the brakes last looked at? Call Eastshore Honda."
+    },
+    {
+      "name": "Reading a forwarded email about an unrelated topic",
+      "app": "Mail",
+      "title": "Fwd: Q4 company town hall",
+      "visible": "---------- Forwarded message ---------\n> Reminder that the Q4 company town hall is next Wednesday at 10 AM in the main auditorium.\n> Submit questions in advance through the internal form."
+    },
+    {
+      "name": "Asking in an unrelated reply with a Chrome profile title",
+      "app": "Mail",
+      "title": "Re: Team lunch poll - Google Chrome - Work",
+      "visible": "Jordan: Did you save the catering menu from that Mediterranean place we talked about?",
+      "focused": "Sure, let me dig up the menu for you."
     }
   ],
   "retrieval": [

@@ -62,9 +62,16 @@ public final class ContextReader {
 
     // MARK: - Observing
 
-    private static let notifications = [
-        kAXFocusedWindowChangedNotification, kAXMainWindowChangedNotification, kAXFocusedUIElementChangedNotification,
-        kAXTitleChangedNotification, kAXValueChangedNotification, kAXSelectedTextChangedNotification,
+    /// App-wide notifications only for window, focus, and title changes. Value and selection
+    /// changes are subscribed solely on the focused editable element so ticking clocks, video
+    /// progress bars, scrollbars, and streaming output in background panes never reset dwell.
+    private static let appNotifications = [
+        kAXFocusedWindowChangedNotification, kAXMainWindowChangedNotification,
+        kAXFocusedUIElementChangedNotification, kAXTitleChangedNotification,
+    ]
+
+    private static let editableRoles: Set<String> = [
+        kAXTextAreaRole, kAXTextFieldRole, kAXComboBoxRole, "AXWebArea",
     ]
 
     private func observeFrontmost() {
@@ -74,23 +81,27 @@ public final class ContextReader {
         detach()
         observedPID = pid
         let element = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(element, 0.25)
         enableManualAccessibility(element, pid: pid)
         var created: AXObserver?
         let callback: AXObserverCallback = { _, element, notification, refcon in
             guard let refcon else { return }
             let reader = Unmanaged<ContextReader>.fromOpaque(refcon).takeUnretainedValue()
             MainActor.assumeIsolated {
-                let edited = notification as String == kAXValueChangedNotification &&
+                let name = notification as String
+                let edited = name == kAXValueChangedNotification &&
                     reader.observedField.map { CFEqual(element, $0) } == true
                 let navigation = [kAXFocusedWindowChangedNotification, kAXMainWindowChangedNotification,
-                                  kAXFocusedUIElementChangedNotification].contains(notification as String)
-                reader.observeFocusedField()
+                                  kAXFocusedUIElementChangedNotification].contains(name)
+                if navigation {
+                    reader.observeFocusedField()
+                }
                 reader.onChange?(edited ? .textEdited : (navigation ? .navigation : .context))
             }
         }
         guard AXObserverCreate(pid, callback, &created) == .success, let created else { return }
         let refcon = Unmanaged.passUnretained(self).toOpaque()
-        for name in Self.notifications {
+        for name in Self.appNotifications {
             AXObserverAddNotification(created, element, name as CFString, refcon)
         }
         CFRunLoopAddSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(created), .defaultMode)
@@ -98,21 +109,30 @@ public final class ContextReader {
         observeFocusedField()
     }
 
-    /// Value and selection notifications belong to the editable element. Subscribing
-    /// only to the app does not reliably report typing inside Messages or other apps.
+    /// Value and selection notifications belong only to the focused element, and value changes
+    /// are only observed on editable controls (never scrollbars, progress bars, or clocks).
     private func observeFocusedField() {
         guard let observer else { return }
         let app = AXUIElementCreateApplication(observedPID)
+        AXUIElementSetMessagingTimeout(app, 0.15)
         let focused: AXUIElement? = attribute(app, kAXFocusedUIElementAttribute)
         if let focused, let observedField, CFEqual(focused, observedField) { return }
-        let notifications = [kAXValueChangedNotification, kAXSelectedTextChangedNotification]
+        let allFieldNotifications = [kAXValueChangedNotification, kAXSelectedTextChangedNotification]
         if let observedField {
-            for name in notifications { AXObserverRemoveNotification(observer, observedField, name as CFString) }
+            for name in allFieldNotifications { AXObserverRemoveNotification(observer, observedField, name as CFString) }
         }
         observedField = focused
         if let focused {
+            AXUIElementSetMessagingTimeout(focused, 0.15)
+            let role: String = attribute(focused, kAXRoleAttribute) ?? ""
+            let subrole: String = attribute(focused, kAXSubroleAttribute) ?? ""
+            guard subrole != (kAXSecureTextFieldSubrole as String) else { return }
+            let editable = Self.editableRoles.contains(role) || attribute(focused, "AXEditableAncestor") as AXUIElement? != nil
             let refcon = Unmanaged.passUnretained(self).toOpaque()
-            for name in notifications { AXObserverAddNotification(observer, focused, name as CFString, refcon) }
+            AXObserverAddNotification(observer, focused, kAXSelectedTextChangedNotification as CFString, refcon)
+            if editable {
+                AXObserverAddNotification(observer, focused, kAXValueChangedNotification as CFString, refcon)
+            }
         }
     }
 
@@ -146,6 +166,7 @@ public final class ContextReader {
 
         let window: AXUIElement? = attribute(element, kAXFocusedWindowAttribute) ?? attribute(element, kAXMainWindowAttribute)
         if let window {
+            AXUIElementSetMessagingTimeout(window, 0.15)
             snapshot.windowTitle = attribute(window, kAXTitleAttribute) ?? ""
             if let document: String = attribute(window, kAXDocumentAttribute), let url = URL(string: document), url.isFileURL {
                 snapshot.documentPath = url.path
@@ -153,25 +174,31 @@ public final class ContextReader {
         }
 
         var isSecure = false
-        if let focused: AXUIElement = attribute(element, kAXFocusedUIElementAttribute) {
+        let focused: AXUIElement? = attribute(element, kAXFocusedUIElementAttribute)
+        if let focused {
+            AXUIElementSetMessagingTimeout(focused, 0.15)
             let role: String = attribute(focused, kAXRoleAttribute) ?? ""
             let subrole: String = attribute(focused, kAXSubroleAttribute) ?? ""
             isSecure = subrole == (kAXSecureTextFieldSubrole as String)
             if !isSecure {
                 snapshot.selection = String((attribute(focused, kAXSelectedTextAttribute) ?? "").prefix(4_000))
-                if [kAXTextAreaRole, kAXTextFieldRole, kAXComboBoxRole, "AXWebArea"].contains(role) || attribute(focused, "AXEditableAncestor") as AXUIElement? != nil {
-                    let value: String = attribute(focused, kAXValueAttribute) ?? ""
-                    snapshot.focusedText = String(value.prefix(8_000))
+                if Self.editableRoles.contains(role) || attribute(focused, "AXEditableAncestor") as AXUIElement? != nil {
+                    snapshot.focusedText = Self.readFocusedText(focused, budget: 8_000)
                 }
             }
         }
 
         if let window, !isSecure {
-            var walk = TreeWalk()
-            walk.collect(window)
+            var walk = TreeWalk(bundleID: bundleID)
+            walk.collect(window, focused: focused)
             snapshot.visibleText = walk.text
             snapshot.recipients = walk.recipients
             if let url = walk.url { snapshot.url = url }
+            if bundleID == "com.apple.MobileSMS",
+               (snapshot.windowTitle.isEmpty || snapshot.windowTitle == "Messages"),
+               let header = walk.conversationHeader {
+                snapshot.windowTitle = header
+            }
         }
 
         var isPrivate = false
@@ -191,6 +218,43 @@ public final class ContextReader {
         return CapturedContext(snapshot: snapshot, isPrivate: isPrivate, privacyUnknown: privacyUnknown, isSecure: isSecure)
     }
 
+    /// Reads up to `budget` characters around the user's caret in long editors so typing near
+    /// the bottom of a large note, email, or document is never truncated off.
+    static func readFocusedText(_ focused: AXUIElement, budget: Int = 8_000) -> String {
+        if let total: Int = attribute(focused, kAXNumberOfCharactersAttribute), total > budget,
+           let selectedRange = cfRangeAttribute(focused, kAXSelectedTextRangeAttribute) {
+            let caret = max(0, min(total, selectedRange.location + selectedRange.length))
+            let before = min(caret, (budget * 3) / 4)
+            let start = max(0, min(caret - before, total - budget))
+            let length = min(budget, total - start)
+            if let slice = stringForRange(focused, location: start, length: length), !slice.isEmpty {
+                return slice
+            }
+        }
+        let value: String = attribute(focused, kAXValueAttribute) ?? ""
+        guard value.count > budget else { return value }
+        if let selectedRange = cfRangeAttribute(focused, kAXSelectedTextRangeAttribute) {
+            return sliceAroundCaret(value, caretUTF16: selectedRange.location + selectedRange.length, budget: budget)
+        }
+        // Without caret metadata, keep the opening header and the trailing text where edits usually occur.
+        let headCount = budget / 5
+        let tailCount = budget - headCount - 1
+        return String(value.prefix(headCount)) + "\n" + String(value.suffix(tailCount))
+    }
+
+    /// Pure helper for slicing a long string around a UTF-16 caret offset (unit-tested directly).
+    nonisolated static func sliceAroundCaret(_ text: String, caretUTF16: Int, budget: Int) -> String {
+        guard text.count > budget, budget > 0 else { return text }
+        let ns = text as NSString
+        let total = ns.length
+        let caret = max(0, min(total, caretUTF16))
+        let before = min(caret, (budget * 3) / 4)
+        let start = max(0, min(caret - before, total - budget))
+        let length = min(budget, total - start)
+        let raw = ns.rangeOfComposedCharacterSequences(for: NSRange(location: start, length: length))
+        return ns.substring(with: raw)
+    }
+
     /// The frontmost window's document, cheaply: for marking files you have open as recently used.
     public func frontmostDocumentPath() -> String? {
         guard Self.isTrusted, let app = NSWorkspace.shared.frontmostApplication else { return nil }
@@ -203,58 +267,140 @@ public final class ContextReader {
     }
 }
 
-/// Collects a window's text breadth-first, within a node, time and character budget,
-/// skipping menus and toolbars.
+/// Hashable wrapper around `AXUIElement` using `CFHash`/`CFEqual` to deduplicate visited nodes.
+private struct AXElementKey: Hashable {
+    let element: AXUIElement
+    func hash(into hasher: inout Hasher) { hasher.combine(CFHash(element)) }
+    static func == (lhs: Self, rhs: Self) -> Bool { CFEqual(lhs.element, rhs.element) }
+}
+
+/// Collects a window's text within a node, time and character budget, prioritizing the focused
+/// content pane before sidebars and skipping menus, toolbars, and secure fields.
 struct TreeWalk {
     static let characterBudget = 8_000
+    static let focusedPaneBudget = 6_000
     static let nodeBudget = 4_000
     static let timeBudget: TimeInterval = 0.06
 
+    let bundleID: String
     var pieces: [String] = []
     var characters = 0
     var recipients: [String] = []
     var url: String?
+    var conversationHeader: String?
+
+    init(bundleID: String = "") { self.bundleID = bundleID }
 
     var text: String { pieces.joined(separator: "\n") }
 
-    static let skippedRoles: Set<String> = ["AXMenuBar", "AXMenu", "AXToolbar", "AXScrollBar", "AXImage", "AXSecureTextField"]
+    static let skippedRoles: Set<String> = ["AXMenuBar", "AXMenu", "AXToolbar", "AXScrollBar", "AXImage"]
+    static let contentContainerRoles: Set<String> = ["AXWebArea", "AXScrollArea"]
 
-    mutating func collect(_ root: AXUIElement) {
+    mutating func collect(_ root: AXUIElement, focused: AXUIElement? = nil) {
         let started = Date()
-        var queue: [AXUIElement] = [root]
-        var visited = 0
+        var visitedCount = 0
+        var visitedElements: Set<AXElementKey> = []
         var seen: Set<String> = []
-        while !queue.isEmpty, visited < Self.nodeBudget, characters < Self.characterBudget {
-            if visited % 64 == 0, Date().timeIntervalSince(started) > Self.timeBudget { break }
-            let element = queue.removeFirst()
-            visited += 1
+
+        // Walk the focused content pane first so Slack/Notion/Chrome/Mail sidebars cannot
+        // exhaust the 60 ms / 8,000-character budget before reaching the active document or thread.
+        if let focused, let container = contentContainer(from: focused, stopAt: root) {
+            walk(container, limit: Self.focusedPaneBudget, started: started,
+                 visitedCount: &visitedCount, visitedElements: &visitedElements, seen: &seen)
+        }
+        walk(root, limit: Self.characterBudget, started: started,
+             visitedCount: &visitedCount, visitedElements: &visitedElements, seen: &seen)
+    }
+
+    private func contentContainer(from focused: AXUIElement, stopAt root: AXUIElement) -> AXUIElement? {
+        var cursor: AXUIElement? = focused
+        var candidate: AXUIElement?
+        for _ in 0..<12 {
+            guard let current = cursor, !CFEqual(current, root) else { break }
+            let role: String = attribute(current, kAXRoleAttribute) ?? ""
+            if role == "AXWebArea" { return current }
+            if Self.contentContainerRoles.contains(role), candidate == nil { candidate = current }
+            cursor = attribute(current, kAXParentAttribute)
+        }
+        return candidate
+    }
+
+    private mutating func walk(_ start: AXUIElement, limit: Int, started: Date,
+                               visitedCount: inout Int, visitedElements: inout Set<AXElementKey>,
+                               seen: inout Set<String>) {
+        var queue: [AXUIElement] = [start]
+        var cursor = 0
+        while cursor < queue.count, visitedCount < Self.nodeBudget, characters < limit {
+            if visitedCount % 64 == 0, Date().timeIntervalSince(started) > Self.timeBudget { break }
+            let element = queue[cursor]
+            cursor += 1
+            guard visitedElements.insert(AXElementKey(element: element)).inserted else { continue }
+            visitedCount += 1
             let role: String = attribute(element, kAXRoleAttribute) ?? ""
             if Self.skippedRoles.contains(role) { continue }
+            let subrole: String = attribute(element, kAXSubroleAttribute) ?? ""
+            // Never read or descend into secure password fields (AXSecureTextField is a subrole).
+            if subrole == (kAXSecureTextFieldSubrole as String) { continue }
+
+            if Self.contentContainerRoles.contains(role) {
+                AXUIElementSetMessagingTimeout(element, 0.15)
+            }
             if role == "AXWebArea", url == nil, let link: URL = attribute(element, kAXURLAttribute) {
                 url = link.absoluteString
             }
             if role == kAXStaticTextRole as String || role == kAXTextAreaRole as String || role == "AXHeading" {
-                if let value: String = attribute(element, kAXValueAttribute) ?? attribute(element, kAXTitleAttribute) {
-                    add(value, seen: &seen)
-                }
+                let value: String? = attribute(element, kAXValueAttribute)
+                    ?? attribute(element, kAXTitleAttribute)
+                    ?? attribute(element, kAXDescriptionAttribute)
+                if let value { add(value, limit: limit, seen: &seen) }
             }
             if role == kAXTextFieldRole as String || role == "AXTokenField" {
                 let label: String = (attribute(element, kAXDescriptionAttribute) ?? attribute(element, kAXTitleAttribute) ?? "").lowercased()
+                let value: String = attribute(element, kAXValueAttribute) ?? ""
                 if ["to:", "to", "cc:", "cc"].contains(label) {
-                    let value: String = attribute(element, kAXValueAttribute) ?? ""
-                    recipients += value.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+                    let parsed = value.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+                    recipients += parsed
+                    if bundleID == "com.apple.MobileSMS", conversationHeader == nil, !parsed.isEmpty {
+                        conversationHeader = parsed.joined(separator: ", ")
+                    }
+                } else if subrole != (kAXSearchFieldSubrole as String), value.count >= 3 {
+                    // Collect readable non-secure fields such as Mail Subject lines and issue titles.
+                    add(value, limit: limit, seen: &seen)
                 }
             }
-            let children: [AXUIElement] = attribute(element, kAXVisibleChildrenAttribute) ?? attribute(element, kAXChildrenAttribute) ?? []
+            if bundleID == "com.apple.MobileSMS" {
+                let desc: String = attribute(element, kAXDescriptionAttribute) ?? ""
+                if conversationHeader == nil {
+                    if desc.hasPrefix("Conversation with ") {
+                        let name = String(desc.dropFirst("Conversation with ".count)).trimmingCharacters(in: .whitespacesAndNewlines)
+                        if !name.isEmpty { conversationHeader = name }
+                    } else if role == "AXHeading" || role == kAXButtonRole as String,
+                              let title: String = attribute(element, kAXTitleAttribute),
+                              desc.localizedCaseInsensitiveContains("recipient") || desc.localizedCaseInsensitiveContains("conversation") {
+                        let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
+                        if !trimmed.isEmpty, trimmed != "Messages" { conversationHeader = trimmed }
+                    }
+                }
+                // Modern Apple Messages puts bubble text in AXDescription on AXGroup / AXCell elements.
+                if (role == kAXGroupRole as String || role == "AXCell"), desc.count >= 8,
+                   !desc.hasPrefix("Conversation with ") {
+                    add(desc, limit: limit, seen: &seen)
+                }
+            }
+            // Fall back to kAXChildrenAttribute when kAXVisibleChildrenAttribute is nil OR empty.
+            let visible: [AXUIElement]? = attribute(element, kAXVisibleChildrenAttribute)
+            let children: [AXUIElement] = (visible?.isEmpty == false ? visible : nil)
+                ?? attribute(element, kAXChildrenAttribute) ?? []
             queue.append(contentsOf: children.prefix(200))
         }
     }
 
-    private mutating func add(_ value: String, seen: inout Set<String>) {
+    private mutating func add(_ value: String, limit: Int, seen: inout Set<String>) {
         let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
         guard trimmed.count >= 2, !seen.contains(trimmed) else { return }
         seen.insert(trimmed)
-        let room = Self.characterBudget - characters
+        let room = limit - characters
+        guard room > 0 else { return }
         let piece = String(trimmed.prefix(room))
         pieces.append(piece)
         characters += piece.count + 1
@@ -269,4 +415,24 @@ func attribute<T>(_ element: AXUIElement, _ name: String) -> T? {
     if T.self == [AXUIElement].self { return value as? [AXUIElement] as? T }
     if T.self == URL.self { return (value as? URL) as? T ?? (value as? String).flatMap(URL.init(string:)) as? T }
     return value as? T
+}
+
+private func cfRangeAttribute(_ element: AXUIElement, _ name: String) -> CFRange? {
+    var raw: CFTypeRef?
+    guard AXUIElementCopyAttributeValue(element, name as CFString, &raw) == .success,
+          let raw, CFGetTypeID(raw) == AXValueGetTypeID() else { return nil }
+    let axValue = raw as! AXValue
+    guard AXValueGetType(axValue) == .cfRange else { return nil }
+    var range = CFRange()
+    return AXValueGetValue(axValue, .cfRange, &range) ? range : nil
+}
+
+private func stringForRange(_ element: AXUIElement, location: Int, length: Int) -> String? {
+    var range = CFRange(location: location, length: length)
+    guard let axRange = AXValueCreate(.cfRange, &range) else { return nil }
+    var raw: CFTypeRef?
+    guard AXUIElementCopyParameterizedAttributeValue(
+        element, kAXStringForRangeParameterizedAttribute as CFString, axRange, &raw
+    ) == .success else { return nil }
+    return raw as? String
 }

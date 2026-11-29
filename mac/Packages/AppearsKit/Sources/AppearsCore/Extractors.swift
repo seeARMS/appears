@@ -52,8 +52,9 @@ public enum Extractor {
             let text = await recognizeText(in: image)
             var extraction = Extraction()
             extraction.images = [(.whole, image, text)]
-            // Screenshots of text are found best by their words.
-            if text.count >= 80 { extraction.texts = [(.whole, String(text.prefix(chunkCharacters * 2)))] }
+            // Screenshots and photos with readable text (including short WiFi labels or door codes)
+            // are found best when their OCR words also enter full-text and text-vector search.
+            if text.count >= 12 { extraction.texts = [(.whole, String(text.prefix(chunkCharacters * 2)))] }
             return extraction
         case .note, .message:
             return nil
@@ -68,14 +69,15 @@ public enum Extractor {
         return extraction
     }
 
-    /// Whether text is mostly not words: fewer than half its visible characters are letters.
+    /// Whether text is mostly not words: fewer than 35% of its visible characters are letters.
+    /// Allows itemized receipts and invoices while still skipping numeric CSVs and hex dumps.
     static func looksLikeData(_ text: String) -> Bool {
         var letters = 0, visible = 0
         for character in text.prefix(4_000) where !character.isWhitespace {
             visible += 1
             if character.isLetter { letters += 1 }
         }
-        return visible > 200 && Double(letters) / Double(visible) < 0.5
+        return visible > 200 && Double(letters) / Double(visible) < 0.35
     }
 
     static func metadataText(_ item: Item) -> String {
@@ -239,7 +241,7 @@ public enum Extractor {
                 let ocr = await recognizeText(in: image)
                 if Task.isCancelled { return nil }
                 extraction.images.append((.page(number), image, ocr.isEmpty ? text : ocr))
-                if ocr.count >= 80 { extraction.texts.append((.page(number), ocr)) }
+                if ocr.count >= 12 { extraction.texts.append((.page(number), ocr)) }
             }
         }
         if extraction.isEmpty { extraction.texts = [(.whole, metadataText(item))] }
@@ -269,9 +271,10 @@ public enum Extractor {
         return CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary)
     }
 
-    /// Icons, emoji and UI assets aren't worth indexing.
+    /// Icons, emoji and tiny UI assets aren't worth indexing, while cropped confirmation or
+    /// password banners (e.g. 240×56) still carry useful text.
     static func isWorthIndexing(_ image: CGImage) -> Bool {
-        max(image.width, image.height) >= 240 && min(image.width, image.height) >= 120
+        max(image.width, image.height) >= 160 && min(image.width, image.height) >= 48
     }
 
     /// The text in an image, one line per recognized line, with Vision's on-device OCR.

@@ -42,15 +42,38 @@ public enum NotesReader {
         return try DatabaseQueue(path: url.path, configuration: config)
     }
 
-    private static func schemaColumns(_ db: Database) throws -> (title: String, modified: String, created: String, locked: String, deleted: String)? {
+    private struct NoteSchema {
+        let title: String
+        let modified: String
+        let created: String
+        let join: String
+        let filter: String
+    }
+
+    private static func schemaColumns(_ db: Database) throws -> NoteSchema? {
         let columns = Set(try db.columns(in: "ZICCLOUDSYNCINGOBJECT").map(\.name))
         func first(_ names: [String]) -> String? { names.first(where: columns.contains) }
         guard let title = first(["ZTITLE1", "ZTITLE"]) else { return nil }
         let modified = first(["ZMODIFICATIONDATE1", "ZMODIFICATIONDATE"]) ?? "NULL"
         let created = first(["ZCREATIONDATE3", "ZCREATIONDATE1", "ZCREATIONDATE"]) ?? "NULL"
-        let locked = first(["ZISPASSWORDPROTECTED"]).map { "AND COALESCE(n.\($0), 0) = 0" } ?? ""
-        let deleted = first(["ZMARKEDFORDELETION"]).map { "AND COALESCE(n.\($0), 0) = 0" } ?? ""
-        return (title, modified, created, locked, deleted)
+        var filters: [String] = []
+        if let locked = first(["ZISPASSWORDPROTECTED"]) {
+            filters.append("AND COALESCE(n.\(locked), 0) = 0")
+        }
+        if let deleted = first(["ZMARKEDFORDELETION"]) {
+            filters.append("AND COALESCE(n.\(deleted), 0) = 0")
+        }
+        var join = ""
+        if columns.contains("ZFOLDER") {
+            let hasFolderType = columns.contains("ZFOLDERTYPE")
+            let hasFolderTitle = columns.contains("ZTITLE2")
+            if hasFolderType || hasFolderTitle {
+                join = "LEFT JOIN ZICCLOUDSYNCINGOBJECT f ON f.Z_PK = n.ZFOLDER"
+                if hasFolderType { filters.append("AND COALESCE(f.ZFOLDERTYPE, 0) != 1") }
+                if hasFolderTitle { filters.append("AND COALESCE(f.ZTITLE2, '') != 'Recently Deleted'") }
+            }
+        }
+        return NoteSchema(title: title, modified: modified, created: created, join: join, filter: filters.joined(separator: " "))
     }
 
     /// Lightweight metadata scan without loading or gunzipping note blobs.
@@ -61,8 +84,8 @@ public enum NotesReader {
             let rows = try Row.fetchAll(db, sql: """
                 SELECT n.ZIDENTIFIER AS identifier, n.\(s.title) AS title, n.\(s.modified) AS modified,
                        n.\(s.created) AS created, length(d.ZDATA) AS data_length
-                FROM ZICCLOUDSYNCINGOBJECT n JOIN ZICNOTEDATA d ON d.ZNOTE = n.Z_PK
-                WHERE n.\(s.title) IS NOT NULL AND d.ZDATA IS NOT NULL \(s.locked) \(s.deleted)
+                FROM ZICCLOUDSYNCINGOBJECT n JOIN ZICNOTEDATA d ON d.ZNOTE = n.Z_PK \(s.join)
+                WHERE n.\(s.title) IS NOT NULL AND d.ZDATA IS NOT NULL \(s.filter)
                 """)
             let reference = Date(timeIntervalSinceReferenceDate: 0)
             return rows.compactMap { row -> NoteMetadata? in
@@ -91,9 +114,9 @@ public enum NotesReader {
                 let rows = try Row.fetchAll(db, sql: """
                     SELECT n.ZIDENTIFIER AS identifier, n.\(s.title) AS title, n.\(s.modified) AS modified,
                            n.\(s.created) AS created, d.ZDATA AS data
-                    FROM ZICCLOUDSYNCINGOBJECT n JOIN ZICNOTEDATA d ON d.ZNOTE = n.Z_PK
+                    FROM ZICCLOUDSYNCINGOBJECT n JOIN ZICNOTEDATA d ON d.ZNOTE = n.Z_PK \(s.join)
                     WHERE n.ZIDENTIFIER IN (\(marks))
-                      AND n.\(s.title) IS NOT NULL AND d.ZDATA IS NOT NULL \(s.locked) \(s.deleted)
+                      AND n.\(s.title) IS NOT NULL AND d.ZDATA IS NOT NULL \(s.filter)
                     """, arguments: StatementArguments(Array(chunk)))
                 for row in rows {
                     guard let identifier = row["identifier"] as String?, let data = row["data"] as Data?,
@@ -116,8 +139,8 @@ public enum NotesReader {
             let rows = try Row.fetchAll(db, sql: """
                 SELECT n.ZIDENTIFIER AS identifier, n.\(s.title) AS title, n.\(s.modified) AS modified,
                        n.\(s.created) AS created, d.ZDATA AS data
-                FROM ZICCLOUDSYNCINGOBJECT n JOIN ZICNOTEDATA d ON d.ZNOTE = n.Z_PK
-                WHERE n.\(s.title) IS NOT NULL AND d.ZDATA IS NOT NULL \(s.locked) \(s.deleted)
+                FROM ZICCLOUDSYNCINGOBJECT n JOIN ZICNOTEDATA d ON d.ZNOTE = n.Z_PK \(s.join)
+                WHERE n.\(s.title) IS NOT NULL AND d.ZDATA IS NOT NULL \(s.filter)
                 """)
             return rows.compactMap { row -> Note? in
                 guard let identifier = row["identifier"] as String?, let data = row["data"] as Data?,

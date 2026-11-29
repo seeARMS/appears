@@ -70,6 +70,14 @@ public struct SurfacePolicy: Sendable {
         return eligible.sorted { $0.confidence > $1.confidence }
     }
 
+    /// Only items the decision model considered plausible (`confidence >= 0.05`, or the leading
+    /// item as a fallback) are marked surfaced in this topic, so low-probability tail items in a
+    /// 10-row panel aren't permanently suppressed if the user later asks about them.
+    public static func surfacedItemIDs(for suggestions: [Suggestion]) -> [Int64] {
+        let plausible = suggestions.filter { $0.confidence >= 0.05 }.map(\.item.id)
+        return plausible.isEmpty ? suggestions.prefix(1).map(\.item.id) : plausible
+    }
+
     public mutating func didSurface(itemIDs: [Int64], topic: String, at now: Date = Date()) {
         shownItems[topic, default: []].formUnion(itemIDs)
         lastSurface = now

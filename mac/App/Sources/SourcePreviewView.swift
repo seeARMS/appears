@@ -34,7 +34,8 @@ struct SourcePreviewView: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 12) {
                     if let evidence = suggestion.evidence {
-                        QuotedLine(line: MatchedLine(segments: [.init(evidence.text)]))
+                        let text = contacts?.displayText(evidence.text, for: suggestion.item) ?? evidence.text
+                        QuotedLine(line: MatchedLine(segments: [.init(text)]))
                     }
                     else if let line = suggestion.line { QuotedLine(line: contacts?.displayLine(line, for: suggestion.item) ?? line) }
                     Text(passage.isEmpty ? "No readable passage is available. Open the original to view it." : passage)

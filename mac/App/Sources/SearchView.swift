@@ -211,8 +211,11 @@ private struct SearchResultRow: View {
 
     var body: some View {
         let source = suggestion.unit.text.isEmpty ? suggestion.snippet : suggestion.unit.text
-        let evidence = SuggestionEvidence(suggestion, terms: queryTerms, style: .search,
-                                          sourceText: contacts.displayText(source, for: suggestion.item))
+        let evidence = SuggestionEvidence(
+            suggestion, terms: queryTerms, style: .search,
+            sourceText: contacts.displayText(source, for: suggestion.item),
+            evidenceText: suggestion.evidence.map { contacts.displayText($0.text, for: suggestion.item) }
+        )
         Button(action: open) {
             HStack(alignment: .top, spacing: 12) {
                 ZStack {
