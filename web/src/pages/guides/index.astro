@@ -3,7 +3,7 @@ import Base from "../../layouts/Base.astro";
 import SiteHeader from "../../components/SiteHeader.astro";
 import SiteFooter from "../../components/SiteFooter.astro";
 import Icon from "../../components/Icon.astro";
-import { GUIDES, GUIDES_INDEX, GUIDE_TEXT, NAME, SITE, guidePath } from "../../site";
+import { AUTHOR, GUIDES, GUIDES_INDEX, GUIDE_TEXT, NAME, SITE, guidePath } from "../../site";
 
 const url = new URL(GUIDES_INDEX.path, SITE).href;
 const schema = [
@@ -16,6 +16,7 @@ const schema = [
     inLanguage: "en",
     isPartOf: { "@id": `${SITE}/#website` },
     about: { "@id": `${SITE}/#app` },
+    author: { "@id": AUTHOR.id },
     mainEntity: {
       "@type": "ItemList",
       itemListElement: GUIDES.map((guide, i) => ({

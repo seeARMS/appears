@@ -11,7 +11,7 @@ import { AUTHOR, GUIDES_INDEX, GUIDE_TEXT, NAME, SOURCE_LABEL, SOURCE_URL } from
       <span class="wordmark">appears</span>
     </a>
     <p>
-      {NAME} is made by <a href={AUTHOR.url}>{AUTHOR.name}</a>.
+      {NAME} is made by <a href={AUTHOR.url} rel="me noopener">{AUTHOR.name}</a>.
     </p>
     <nav class="foot-links" aria-label="Footer navigation">
       <a href={GUIDES_INDEX.path}>{GUIDE_TEXT.nav}</a>
