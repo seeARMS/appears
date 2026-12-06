@@ -16,12 +16,19 @@ export const SOURCE_LABEL = "GitHub";
 
 export const AUTHOR = {
   name: "Colin Armstrong",
-  url: "https://armstr.ng",
+  alternateName: ["colinarms", "seeARMS"],
+  jobTitle: "Founder & CEO",
+  url: "https://armstr.ng/",
   id: "https://armstr.ng/#person",
   // Kept word for word the same on every one of Colin's sites.
   disambiguation:
     "Founder and CEO of Paragraph (paragraph.com), a software engineer and entrepreneur in the San Francisco Bay Area who previously worked at Google and Coinbase.",
-  sameAs: ["https://x.com/colinarms", "https://www.linkedin.com/in/colinarms", "https://github.com/seeARMS"],
+  worksFor: {
+    id: "https://paragraph.com/#organization",
+    name: "Paragraph",
+    url: "https://paragraph.com/",
+  },
+  sameAs: ["https://x.com/colinarms", "https://linkedin.com/in/colinarms", "https://github.com/seeARMS"],
 };
 
 /** The app's schema.org disambiguatingDescription, also llms.txt's summary. Keep it verbatim. */
@@ -294,6 +301,12 @@ export const FAQ = [
   {
     q: "What does it cost, and what do I need?",
     a: [`Nothing: it's free and open source (${LICENSE}). It needs a ${HARDWARE} running ${OPERATING_SYSTEM}.`],
+  },
+  {
+    q: "Who built Appears?",
+    a: [
+      `Appears is built by [${AUTHOR.name}](${AUTHOR.url}), founder and CEO of [Paragraph](https://paragraph.com) and formerly an anti-abuse and privacy engineering manager at Google. More of his tools and writing are at [armstr.ng](${AUTHOR.url}).`,
+    ],
   },
 ] as const;
 

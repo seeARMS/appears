@@ -14,7 +14,8 @@
   <a href="https://appea.rs/app.dmg"><strong>Download for Mac</strong></a> ·
   <a href="https://appea.rs">appea.rs</a> ·
   <a href="#build-from-source">Build from source</a> ·
-  <a href="#for-agents-mcp">MCP server</a>
+  <a href="#for-agents-mcp">MCP server</a> ·
+  By <a href="https://armstr.ng">Colin Armstrong</a>
 </p>
 
 <p align="center">

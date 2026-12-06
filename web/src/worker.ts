@@ -48,8 +48,9 @@ export default {
     }
     const reading = request.method === "GET" || request.method === "HEAD";
     const page = pages.find((page) => url.pathname === page.path || url.pathname === page.markdown);
-    const markdown = page && (url.pathname === page.markdown || prefersMarkdown(request.headers.get("accept")));
-    if (reading && markdown) {
+    const negotiated = Boolean(page && url.pathname !== page.markdown && prefersMarkdown(request.headers.get("accept")));
+    const markdown = Boolean(page && (url.pathname === page.markdown || negotiated));
+    if (reading && markdown && page) {
       const fileURL = new URL(url);
       fileURL.pathname = page.markdown;
       const file = await env.ASSETS.fetch(new Request(fileURL, request));
@@ -59,6 +60,8 @@ export default {
         headers.append("vary", "Accept");
         // Canonical is always appea.rs, also when the workers.dev URL served it.
         headers.set("link", `<${new URL(page.path, SITE).href}>; rel="canonical"`);
+        if (negotiated) headers.set("cache-control", "no-store");
+        else headers.set("x-robots-tag", "noindex");
         return new Response(request.method === "HEAD" ? null : file.body, { status: file.status, statusText: file.statusText, headers });
       }
       return file;

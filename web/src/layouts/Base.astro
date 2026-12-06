@@ -1,6 +1,6 @@
 ---
 import { Font } from "astro:assets";
-import { CARD, DESCRIPTION, NAME } from "../site";
+import { AUTHOR, CARD, DESCRIPTION, NAME } from "../site";
 import "../styles/global.css";
 
 interface Props {
@@ -26,10 +26,12 @@ const jsonLd = schema && JSON.stringify({ "@context": "https://schema.org", "@gr
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>{title}</title>
     <meta name="description" content={description} />
-    <meta name="author" content="Colin Armstrong" />
+    <meta name="author" content={AUTHOR.name} />
+    <link rel="author" href={AUTHOR.url} />
     <link rel="canonical" href={canonical} />
     {markdown && <link rel="alternate" type="text/markdown" href={markdown} />}
     <link rel="describedby" href="/llms.txt" />
+    <link rel="sitemap" type="application/xml" href="/sitemap.xml" />
     <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
     <meta name="color-scheme" content="light dark" />
     <meta name="theme-color" content="#FFFFFF" media="(prefers-color-scheme: light)" />
